@@ -1,0 +1,222 @@
+use crate::cheat::CheatEntry;
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const PROTOCOL_VERSION: u16 = 2;
+pub const DISCOVERY_MAGIC: &[u8; 8] = b"LRETRO01";
+pub const DISCOVERY_QUERY_MAGIC: &[u8; 8] = b"LRETROQ1";
+pub const DISCOVERY_MULTICAST_V4: [u8; 4] = [239, 255, 45, 68];
+pub const MAX_TCP_FRAME_BYTES: usize = 64 * 1024 * 1024; // 64MB cap (for large savestates/chunks)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomBeacon {
+    pub protocol_version: u16,
+    pub room_id: u64,
+    pub room_name: String,
+    pub host_name: String,
+    pub control_port: u16,
+    pub udp_port: u16,
+    pub core_id: String,
+    pub game_title: String,
+    pub game_rel_path: String,
+    pub player_count: u8,
+    pub max_players: u8,
+    pub current_frame: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileTargetDir {
+    Roms,
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequiredFileSpec {
+    pub file_id: String,
+    pub target_dir: FileTargetDir,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub client_id: u32, // 0 = host
+    pub nickname: String,
+    pub seat: Option<u8>, // Some(0..4) = 1P..4P, None = spectator
+    pub ping_ms: u32,
+    pub is_host: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ClientToHost {
+    Hello {
+        protocol_version: u16,
+        nickname: String,
+        installed_cores: Vec<String>,
+        udp_port: u16,
+    },
+    RequestFile {
+        file_id: String,
+        offset: u64,
+    },
+    ReadyToJoin {
+        desired_seat: Option<u8>,
+    },
+    RequestSeatChange {
+        seat: Option<u8>,
+    },
+    RequestResync {
+        frame: u64,
+    },
+    /// Low-latency TCP_NODELAY input path (guarantees controls work even if UDP 45680 is firewalled)
+    InputFrame {
+        seat: u8,
+        latest_frame: u64,
+        inputs: Vec<(u64, u16)>,
+    },
+    Ping {
+        seq: u32,
+        client_time_ms: u64,
+    },
+    Leave {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum HostToClient {
+    Welcome {
+        client_id: u32,
+        room_name: String,
+        host_name: String,
+        core_id: String,
+        game_title: String,
+        primary_rom_rel_path: String,
+        max_players: u8,
+        input_delay: u8,
+        max_rollback: u8,
+        udp_port: u16,
+        files: Vec<RequiredFileSpec>,
+        players: Vec<PlayerInfo>,
+    },
+    Reject {
+        reason: String,
+    },
+    FileChunk {
+        file_id: String,
+        offset: u64,
+        data: Vec<u8>,
+        eof: bool,
+    },
+    JoinSnapshot {
+        assigned_seat: Option<u8>,
+        frame: u64,
+        compressed_state: Vec<u8>,
+        state_crc32: u32,
+        cheats: Vec<CheatEntry>,
+        players: Vec<PlayerInfo>,
+    },
+    ResyncSnapshot {
+        frame: u64,
+        compressed_state: Vec<u8>,
+        state_crc32: u32,
+    },
+    /// Authoritative frame inputs delivered over TCP_NODELAY when UDP hasn't been confirmed yet
+    FrameBundle {
+        latest_frame: u64,
+        frames: Vec<(u64, [u16; 4])>,
+        state_check: Option<(u64, u32)>,
+    },
+    PlayersUpdated {
+        players: Vec<PlayerInfo>,
+    },
+    CheatsUpdated {
+        apply_at_frame: u64,
+        cheats: Vec<CheatEntry>,
+    },
+    GameChanged {
+        core_id: String,
+        game_title: String,
+        primary_rom_rel_path: String,
+        files: Vec<RequiredFileSpec>,
+    },
+    HostClosing {
+        reason: String,
+    },
+    Pong {
+        seq: u32,
+        client_time_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum UdpNetplayPacket {
+    ClientInput {
+        client_id: u32,
+        seat: u8,
+        latest_frame: u64,
+        /// Redundant sliding window of recent (frame, bitmask) pairs
+        inputs: Vec<(u64, u16)>,
+    },
+    HostFrameBundle {
+        latest_frame: u64,
+        /// Recent frames of authoritative 4-player inputs
+        frames: Vec<(u64, [u16; 4])>,
+        /// Periodic (frame, crc32) for desync detection
+        state_check: Option<(u64, u32)>,
+    },
+}
+
+pub async fn write_framed<W, T>(writer: &mut W, msg: &T) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+    T: Serialize,
+{
+    let bytes = bincode::serialize(msg)?;
+    if bytes.len() > MAX_TCP_FRAME_BYTES {
+        return Err(anyhow!("消息超过最大长度限制: {} bytes", bytes.len()));
+    }
+    let len = bytes.len() as u32;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_framed<R, T>(reader: &mut R) -> Result<T>
+where
+    R: AsyncReadExt + Unpin,
+    T: for<'de> Deserialize<'de>,
+{
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_TCP_FRAME_BYTES {
+        return Err(anyhow!("收到非法超长帧: {} bytes", len));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    let msg = bincode::deserialize(&buf)?;
+    Ok(msg)
+}
+
+pub fn compress_state(raw: &[u8]) -> Result<Vec<u8>> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
+pub fn decompress_state(compressed: &[u8]) -> Result<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    let mut dec = ZlibDecoder::new(compressed);
+    let mut out = Vec::new();
+    dec.read_to_end(&mut out)?;
+    Ok(out)
+}

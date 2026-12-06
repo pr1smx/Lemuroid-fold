@@ -1,0 +1,907 @@
+package com.lanretro.app;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.util.SparseIntArray;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class GameView extends SurfaceView implements SurfaceHolder.Callback, Runnable {
+
+    public static final int LAYOUT_AUTO         = 0; // Auto: foldable inner -> split deck, slab -> landscape overlay
+    public static final int LAYOUT_FOLD_SPLIT   = 1; // Top half pure display + bottom half tactile gamepad deck
+    public static final int LAYOUT_SLAB_OVERLAY = 2; // Fullscreen landscape + translucent on-screen arcade buttons
+    public static final int LAYOUT_GAMEPAD_ONLY = 3; // Clean fullscreen (external Bluetooth/USB gamepad)
+
+    public interface HostCallback {
+        void onOpenMenu();
+        void onToggleTurboQuick();
+        void onCycleLayoutQuick();
+    }
+
+    private static class TouchButton {
+        final String label;
+        final int bit;       // 0 for UI action buttons
+        final int actionId;  // 0=normal, 1=menu, 2=turbo, 3=layout
+        final int fillColor;
+        final int activeColor;
+        final boolean isRect;
+        float cx, cy, r;
+        final RectF rect = new RectF();
+        boolean pressed;
+
+        TouchButton(String label, int bit, int actionId, int fillColor, int activeColor, boolean isRect) {
+            this.label = label;
+            this.bit = bit;
+            this.actionId = actionId;
+            this.fillColor = fillColor;
+            this.activeColor = activeColor;
+            this.isRect = isRect;
+        }
+
+        boolean hit(float x, float y) {
+            if (isRect) {
+                return x >= rect.left - 12 && x <= rect.right + 12 && y >= rect.top - 12 && y <= rect.bottom + 12;
+            }
+            float dx = x - cx;
+            float dy = y - cy;
+            float hr = r * 1.18f;
+            return dx * dx + dy * dy <= hr * hr;
+        }
+    }
+
+    private final HostCallback callback;
+    private volatile boolean running = false;
+    private Thread renderThread;
+
+    // Framebuffer
+    private int[] pixelBuf = new int[512 * 512];
+    private Bitmap frameBitmap = null;
+    private int frameW = 0;
+    private int frameH = 0;
+    private long lastFrameSeq = -1;
+    private volatile float aspectRatio = 4f / 3f;
+    private volatile String hudText = "";
+    private volatile boolean resyncing = false;
+    private float resyncSpinDeg = 0f;
+
+    // Layout & controller config
+    private volatile int layoutMode = LAYOUT_AUTO;
+    private volatile float splitRatio = 0.50f;    // 50% display / 50% keyboard deck for foldable crease alignment
+    private volatile float overlayAlpha = 0.78f;  // Opacity for slab overlay buttons
+    private volatile boolean resolvedSplitDeck = false;
+    private volatile boolean resolvedShowControls = true;
+    private float splitY = 0f;
+    private float deckBarBottomY = 0f;
+
+    // Turbo config (desktop parity: per-button bitmask + master toggle + effective ms)
+    private volatile boolean turboEnabled = false;
+    private volatile int turboMask = NativeBridge.BIT_B | NativeBridge.BIT_A;
+    private volatile int turboIntervalMs = 100;
+
+    // Input state
+    private volatile int touchInputMask = 0;
+    private volatile int hwKeyMask = 0;
+    private volatile int hwAxisMask = 0;
+
+    // Virtual joystick
+    private float stickBaseX, stickBaseY, stickRadius;
+    private float stickKnobX, stickKnobY;
+    private float stickTouchZoneMaxX, stickTouchZoneMinY;
+    private int stickPointerId = -1;
+    // Maps pointerId -> bitmask of button indices (1 << btnIdx), supporting multi-button thumb-roll (A+B, C+D, etc.)
+    private final SparseIntArray pointerToBtnBits = new SparseIntArray();
+    private final List<TouchButton> buttons = new ArrayList<>();
+
+    // Paints
+    private final Paint bitmapPaint = new Paint();
+    private final Paint bgPaint = new Paint();
+    private final Paint deckBgPaint = new Paint();
+    private final Paint deckBarPaint = new Paint();
+    private final Paint dividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint wellPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stickBasePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stickStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stickDirPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint stickKnobPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint btnFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint btnStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint btnTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint syncBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint syncArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF syncArcRect = new RectF();
+    private final Rect srcRect = new Rect();
+    private final RectF dstRect = new RectF();
+
+    public GameView(Context context, HostCallback callback) {
+        super(context);
+        this.callback = callback;
+        getHolder().addCallback(this);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setKeepScreenOn(true);
+
+        bitmapPaint.setFilterBitmap(false);
+        bitmapPaint.setDither(false);
+        bgPaint.setColor(0xFF05060B);
+        deckBgPaint.setColor(0xFF101320);
+        deckBarPaint.setColor(0xFF171B2D);
+
+        dividerPaint.setColor(0xFF6C5CE7);
+        dividerPaint.setStrokeWidth(3f);
+
+        wellPaint.setColor(0xFF0B0E18);
+
+        stickBasePaint.setColor(0xFF1B2034);
+        stickStrokePaint.setStyle(Paint.Style.STROKE);
+        stickStrokePaint.setColor(0xCC7B6CF6);
+        stickStrokePaint.setStrokeWidth(4.5f);
+        stickDirPaint.setColor(0xAA9AA3C2);
+        stickDirPaint.setTextAlign(Paint.Align.CENTER);
+        stickDirPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        stickKnobPaint.setColor(0xEE9B8BFF);
+
+        btnStrokePaint.setStyle(Paint.Style.STROKE);
+        btnStrokePaint.setColor(0xBBFFFFFF);
+        btnStrokePaint.setStrokeWidth(3f);
+
+        btnTextPaint.setColor(Color.WHITE);
+        btnTextPaint.setTextAlign(Paint.Align.CENTER);
+        btnTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
+
+        badgeBgPaint.setColor(0xFFFFB142);
+        badgeTextPaint.setColor(0xFF111422);
+        badgeTextPaint.setTextAlign(Paint.Align.CENTER);
+        badgeTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
+
+        hudBgPaint.setColor(0xBB0C101C);
+        hudTextPaint.setColor(0xFFE9EEFF);
+        hudTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
+
+        syncBgPaint.setColor(0xAA0C1222);
+        syncArcPaint.setStyle(Paint.Style.STROKE);
+        syncArcPaint.setColor(0xFF00CEC9);
+        syncArcPaint.setStrokeWidth(4f);
+        syncArcPaint.setStrokeCap(Paint.Cap.ROUND);
+
+        initButtons();
+    }
+
+    private void initButtons() {
+        buttons.clear();
+        // 0..3: Main 4 arcade buttons matching desktop J/K/U/I -> B/A/Y/X
+        buttons.add(new TouchButton("A", NativeBridge.BIT_B, 0, 0xFFE84393, 0xFFFF79B8, false));
+        buttons.add(new TouchButton("B", NativeBridge.BIT_A, 0, 0xFF00B894, 0xFF3BF0C8, false));
+        buttons.add(new TouchButton("C", NativeBridge.BIT_Y, 0, 0xFF0984E3, 0xFF4EB3FF, false));
+        buttons.add(new TouchButton("D", NativeBridge.BIT_X, 0, 0xFFE6A23C, 0xFFFFD56B, false));
+        // 4..5: Shoulder E/L & F/R
+        buttons.add(new TouchButton("E / L", NativeBridge.BIT_L, 0, 0xFF475069, 0xFF7784A8, true));
+        buttons.add(new TouchButton("F / R", NativeBridge.BIT_R, 0, 0xFF475069, 0xFF7784A8, true));
+        // 6..7: Coin / Start
+        buttons.add(new TouchButton("投币", NativeBridge.BIT_SELECT, 0, 0xFFD96548, 0xFFFF8F70, true));
+        buttons.add(new TouchButton("开始", NativeBridge.BIT_START, 0, 0xFF00A8A3, 0xFF3AE8E3, true));
+        // 8..10: Quick Turbo, Layout Switch, Menu
+        buttons.add(new TouchButton("⚡连发", 0, 2, 0xFF3A405A, 0xFFFFB142, true));
+        buttons.add(new TouchButton("📐布局", 0, 3, 0xFF2E3650, 0xFF53C7F0, true));
+        buttons.add(new TouchButton("☰菜单", 0, 1, 0xFF6C5CE7, 0xFF9B8BFF, true));
+    }
+
+    public static boolean isSquareOrFoldableDisplay(int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        float ratio = (float) Math.max(w, h) / (float) Math.min(w, h);
+        // Unfolded foldables (e.g. OPPO Find N 1920x1792 = 1.07, Galaxy Z Fold = 1.19) have ratio < 1.48
+        return ratio < 1.48f;
+    }
+
+    private void layoutControls(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+
+        if (layoutMode == LAYOUT_GAMEPAD_ONLY) {
+            resolvedSplitDeck = false;
+            resolvedShowControls = false;
+            splitY = h;
+            deckBarBottomY = h;
+            return;
+        }
+
+        resolvedShowControls = true;
+        if (layoutMode == LAYOUT_FOLD_SPLIT) {
+            resolvedSplitDeck = true;
+        } else if (layoutMode == LAYOUT_SLAB_OVERLAY) {
+            resolvedSplitDeck = false;
+        } else {
+            // LAYOUT_AUTO
+            resolvedSplitDeck = isSquareOrFoldableDisplay(w, h) || (h > w * 1.15f);
+        }
+
+        if (resolvedSplitDeck) {
+            layoutFoldableSplitDeck(w, h);
+        } else {
+            layoutSlabOverlay(w, h);
+        }
+    }
+
+    private void layoutFoldableSplitDeck(int w, int h) {
+        splitY = h * splitRatio;
+        float deckH = h - splitY;
+        float barH = Math.max(Math.min(deckH * 0.135f, 88f), 56f);
+        deckBarBottomY = splitY + barH;
+
+        float padX = Math.max(w * 0.03f, 24f);
+        float gap = Math.max(w * 0.014f, 10f);
+
+        // 5 tactile deck bar pills along the fold hinge: Coin, Start, Turbo, Layout, Menu
+        int[] barIndices = {6, 7, 8, 9, 10};
+        float pillW = (w - padX * 2f - gap * (barIndices.length - 1)) / barIndices.length;
+        float pillTop = splitY + barH * 0.14f;
+        float pillBot = deckBarBottomY - barH * 0.14f;
+        for (int i = 0; i < barIndices.length; i++) {
+            float l = padX + i * (pillW + gap);
+            buttons.get(barIndices[i]).rect.set(l, pillTop, l + pillW, pillBot);
+        }
+
+        // Control pad area below the hinge bar
+        float padTop = deckBarBottomY + Math.max(deckH * 0.03f, 12f);
+        float padBottom = h - Math.max(deckH * 0.045f, 20f);
+        float padH = Math.max(padBottom - padTop, 160f);
+
+        // Shoulder E/L (left-top of pad) & F/R (right-top of pad)
+        float shW = Math.min(w * 0.22f, 210f);
+        float shH = Math.max(Math.min(padH * 0.15f, 68f), 44f);
+        buttons.get(4).rect.set(padX, padTop, padX + shW, padTop + shH);
+        buttons.get(5).rect.set(w - padX - shW, padTop, w - padX, padTop + shH);
+
+        float mainTop = padTop + shH + Math.max(padH * 0.03f, 10f);
+        float mainH = Math.max(padBottom - mainTop, 120f);
+        float mainCenterY = mainTop + mainH * 0.52f;
+
+        // Left oversized 8-way arcade joystick
+        stickRadius = Math.min(w * 0.165f, mainH * 0.43f);
+        stickRadius = Math.max(stickRadius, 86f);
+        stickBaseX = Math.max(padX + stickRadius * 1.15f, w * 0.22f);
+        stickBaseY = mainCenterY;
+        stickTouchZoneMaxX = w * 0.48f;
+        stickTouchZoneMinY = deckBarBottomY;
+        if (stickPointerId == -1) {
+            stickKnobX = stickBaseX;
+            stickKnobY = stickBaseY;
+        }
+
+        // Right 4-button arcade diamond (A/B bottom row, C/D top row, generous non-overlapping spacing)
+        float btnR = Math.min(w * 0.068f, mainH * 0.185f);
+        btnR = Math.max(btnR, 40f);
+        float dx = btnR * 2.55f;
+        float dy = btnR * 2.52f;
+        float rightCenterX = Math.min(w - padX - btnR * 1.18f - dx * 0.56f, w * 0.75f);
+
+        setCircle(buttons.get(0), rightCenterX - dx * 0.52f, mainCenterY + dy * 0.56f, btnR); // A
+        setCircle(buttons.get(1), rightCenterX + dx * 0.52f, mainCenterY + dy * 0.34f, btnR); // B
+        setCircle(buttons.get(2), rightCenterX - dx * 0.46f, mainCenterY - dy * 0.46f, btnR); // C
+        setCircle(buttons.get(3), rightCenterX + dx * 0.56f, mainCenterY - dy * 0.68f, btnR); // D
+    }
+
+    private void layoutSlabOverlay(int w, int h) {
+        splitY = h;
+        deckBarBottomY = h;
+        float unit = Math.min(w, h);
+        float marginX = Math.max(w * 0.045f, 36f);
+        float marginBottom = Math.max(h * 0.07f, 24f);
+
+        // Left virtual joystick
+        stickRadius = Math.max(unit * 0.175f, 88f);
+        stickBaseX = marginX + stickRadius * 1.15f;
+        stickBaseY = h - marginBottom - stickRadius * 1.05f;
+        stickTouchZoneMaxX = w * 0.48f;
+        stickTouchZoneMinY = h * 0.22f;
+        if (stickPointerId == -1) {
+            stickKnobX = stickBaseX;
+            stickKnobY = stickBaseY;
+        }
+
+        // Right 4-button arcade diamond (clean separation between A/B/C/D)
+        float btnR = Math.max(unit * 0.082f, 40f);
+        float clusterRight = w - marginX - btnR * 1.15f;
+        float clusterBottom = h - marginBottom - btnR * 1.1f;
+        float dx = btnR * 2.42f;
+        float dy = btnR * 2.42f;
+
+        setCircle(buttons.get(0), clusterRight - dx, clusterBottom + btnR * 0.14f, btnR);
+        setCircle(buttons.get(1), clusterRight, clusterBottom - btnR * 0.34f, btnR);
+        setCircle(buttons.get(2), clusterRight - dx * 0.90f, clusterBottom - dy + btnR * 0.14f, btnR);
+        setCircle(buttons.get(3), clusterRight + btnR * 0.06f, clusterBottom - dy - btnR * 0.34f, btnR);
+
+        // Shoulder E/L & F/R
+        float shW = btnR * 2.0f;
+        float shH = btnR * 0.85f;
+        float shY = h * 0.22f;
+        buttons.get(4).rect.set(marginX, shY, marginX + shW, shY + shH);
+        buttons.get(5).rect.set(w - marginX - shW, shY, w - marginX, shY + shH);
+
+        // Top HUD pills: Coin, Start (left) & Turbo, Layout, Menu (right)
+        float topY = Math.max(h * 0.028f, 14f);
+        float pillW = Math.max(unit * 0.145f, 88f);
+        float pillH = Math.max(unit * 0.082f, 44f);
+        float gap = 12f;
+
+        buttons.get(6).rect.set(marginX, topY, marginX + pillW, topY + pillH);
+        buttons.get(7).rect.set(marginX + pillW + gap, topY, marginX + pillW * 2 + gap, topY + pillH);
+
+        buttons.get(10).rect.set(w - marginX - pillW, topY, w - marginX, topY + pillH);
+        buttons.get(9).rect.set(w - marginX - pillW * 2 - gap, topY, w - marginX - pillW - gap, topY + pillH);
+        buttons.get(8).rect.set(w - marginX - pillW * 3 - gap * 2, topY, w - marginX - pillW * 2 - gap * 2, topY + pillH);
+    }
+
+    private void setCircle(TouchButton b, float cx, float cy, float r) {
+        b.cx = cx;
+        b.cy = cy;
+        b.r = r;
+    }
+
+    public void updateMetadata(String hud, float aspect) {
+        this.hudText = hud != null ? hud : "";
+        if (aspect > 0.3f && aspect < 4.0f) {
+            this.aspectRatio = aspect;
+        }
+    }
+
+    public void setResyncing(boolean active) {
+        this.resyncing = active;
+    }
+
+    public void setTurboConfig(boolean enabled, int mask, int intervalMs) {
+        this.turboEnabled = enabled;
+        this.turboMask = mask;
+        this.turboIntervalMs = intervalMs;
+    }
+
+    public void setLayoutConfig(int mode, float splitRatioVal, float overlayAlphaVal) {
+        this.layoutMode = mode;
+        this.splitRatio = Math.max(0.40f, Math.min(0.65f, splitRatioVal));
+        this.overlayAlpha = Math.max(0.30f, Math.min(1.0f, overlayAlphaVal));
+        layoutControls(getWidth(), getHeight());
+    }
+
+    public boolean isResolvedSplitDeck() {
+        return resolvedSplitDeck;
+    }
+
+    public void startLoop() {
+        if (running) return;
+        running = true;
+        renderThread = new Thread(this, "LanRetro-GameLoop");
+        renderThread.start();
+    }
+
+    public void stopLoop() {
+        running = false;
+        if (renderThread != null) {
+            try {
+                renderThread.join(400);
+            } catch (InterruptedException ignored) {
+            }
+            renderThread = null;
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        layoutControls(w, h);
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        layoutControls(getWidth(), getHeight());
+        startLoop();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        layoutControls(width, height);
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        stopLoop();
+    }
+
+    @Override
+    public void run() {
+        final long targetNs = 16_666_667L;
+        while (running) {
+            long startNs = System.nanoTime();
+            int combinedInput = (touchInputMask | hwKeyMask | hwAxisMask) & 0xFFFF;
+            int activeTurbo = turboEnabled ? turboMask : 0;
+
+            long seq = NativeBridge.nativeStepFrame(combinedInput, activeTurbo, turboIntervalMs);
+            if (seq != 0 && seq != lastFrameSeq) {
+                int packed = NativeBridge.nativeCopyFrameArgb(pixelBuf);
+                if (packed < 0) {
+                    int needed = -packed;
+                    pixelBuf = new int[needed];
+                    packed = NativeBridge.nativeCopyFrameArgb(pixelBuf);
+                }
+                if (packed > 0) {
+                    int w = (packed >>> 16) & 0xFFFF;
+                    int h = packed & 0xFFFF;
+                    if (w > 0 && h > 0) {
+                        if (frameBitmap == null || frameW != w || frameH != h) {
+                            frameW = w;
+                            frameH = h;
+                            frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                        }
+                        frameBitmap.setPixels(pixelBuf, 0, w, 0, 0, w, h);
+                        lastFrameSeq = seq;
+                    }
+                }
+            }
+
+            SurfaceHolder holder = getHolder();
+            if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                Canvas canvas = null;
+                try {
+                    canvas = holder.lockCanvas();
+                    if (canvas != null) {
+                        drawScene(canvas);
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (canvas != null) {
+                        try {
+                            holder.unlockCanvasAndPost(canvas);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+
+            long elapsedNs = System.nanoTime() - startNs;
+            long sleepMs = (targetNs - elapsedNs) / 1_000_000L;
+            if (sleepMs > 1) {
+                try {
+                    Thread.sleep(sleepMs - 1);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }
+    }
+
+    private int applyAlpha(int rgb, float alphaFactor) {
+        int a = Math.max(25, Math.min(255, Math.round(255f * alphaFactor)));
+        return (a << 24) | (rgb & 0x00FFFFFF);
+    }
+
+    private void drawScene(Canvas c) {
+        int cw = c.getWidth();
+        int ch = c.getHeight();
+        c.drawRect(0, 0, cw, ch, bgPaint);
+
+        // Compute display viewport (top half for foldable split-deck, full screen for slab/gamepad)
+        float viewTop = 0f;
+        float viewBottom = resolvedSplitDeck ? splitY : ch;
+        float hudReservedH = resolvedSplitDeck ? Math.max(ch * 0.028f, 34f) : 0f;
+        float videoTop = viewTop + hudReservedH;
+        float videoH = Math.max(viewBottom - videoTop, 1f);
+
+        if (frameBitmap != null && frameW > 0 && frameH > 0) {
+            float targetAspect = aspectRatio > 0.3f ? aspectRatio : ((float) frameW / (float) frameH);
+            float boxAspect = (float) cw / videoH;
+            float drawW, drawH;
+            if (boxAspect > targetAspect) {
+                drawH = videoH;
+                drawW = videoH * targetAspect;
+            } else {
+                drawW = cw;
+                drawH = cw / targetAspect;
+            }
+            float left = (cw - drawW) * 0.5f;
+            float top = videoTop + (videoH - drawH) * 0.5f;
+            srcRect.set(0, 0, frameW, frameH);
+            dstRect.set(left, top, left + drawW, top + drawH);
+            c.drawBitmap(frameBitmap, srcRect, dstRect, bitmapPaint);
+        }
+
+        // Tiny unobtrusive corner sync indicator (replaces full-screen Android Toast during auto-resync)
+        if (resyncing) {
+            resyncSpinDeg = (resyncSpinDeg + 10f) % 360f;
+            float badgeR = Math.max(Math.min(cw, ch) * 0.018f, 20f);
+            float sx = (frameBitmap != null && dstRect.width() > 60f) ? (dstRect.left + badgeR + 14f) : (badgeR + 18f);
+            float sy = resolvedSplitDeck
+                    ? (videoTop + badgeR + 12f)
+                    : (Math.max(ch * 0.13f, 96f) + badgeR);
+            c.drawCircle(sx, sy, badgeR, syncBgPaint);
+            float ar = badgeR * 0.56f;
+            syncArcRect.set(sx - ar, sy - ar, sx + ar, sy + ar);
+            c.drawArc(syncArcRect, resyncSpinDeg, 230f, false, syncArcPaint);
+        }
+
+        // Top HUD status pill (auto-clamped between left & right top buttons so it never overlaps controls)
+        String hud = hudText;
+        if (hud != null && !hud.isEmpty()) {
+            float baseSize = resolvedSplitDeck ? Math.max(ch * 0.017f, 22f) : Math.max(ch * 0.025f, 20f);
+            float padX = 18f;
+            float leftBound = 16f;
+            float rightBound = cw - 16f;
+            if (!resolvedSplitDeck && resolvedShowControls && buttons.size() >= 9) {
+                leftBound = buttons.get(7).rect.right + 16f;
+                rightBound = buttons.get(8).rect.left - 16f;
+            }
+            float availW = rightBound - leftBound;
+            if (availW > 80f) {
+                hudTextPaint.setTextSize(baseSize);
+                float maxTextW = Math.max(40f, availW - padX * 2f);
+                String drawHud = hud;
+                float tw = hudTextPaint.measureText(drawHud);
+                if (tw > maxTextW) {
+                    // Gently shrink font first before ellipsizing
+                    float minSize = Math.max(baseSize * 0.78f, 17f);
+                    float scaled = Math.max(minSize, baseSize * (maxTextW / tw));
+                    hudTextPaint.setTextSize(scaled);
+                    tw = hudTextPaint.measureText(drawHud);
+                    if (tw > maxTextW) {
+                        int fit = hudTextPaint.breakText(drawHud, true, Math.max(20f, maxTextW - hudTextPaint.measureText("…")), null);
+                        if (fit > 2 && fit < drawHud.length()) {
+                            drawHud = drawHud.substring(0, fit) + "…";
+                            tw = hudTextPaint.measureText(drawHud);
+                        }
+                    }
+                }
+                float centerX = (leftBound + rightBound) * 0.5f;
+                float topY = resolvedSplitDeck ? 4f : Math.max(ch * 0.028f, 14f);
+                float pillH = resolvedSplitDeck ? Math.max(hudReservedH - 6f, 28f) : Math.max(ch * 0.064f, 38f);
+                float left = centerX - tw * 0.5f - padX;
+                c.drawRoundRect(left, topY, left + tw + padX * 2f, topY + pillH, 16f, 16f, hudBgPaint);
+                Paint.FontMetrics fm = hudTextPaint.getFontMetrics();
+                float textY = topY + pillH * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+                c.drawText(drawHud, centerX - tw * 0.5f, textY, hudTextPaint);
+            }
+        }
+
+        if (!resolvedShowControls) return;
+
+        // Foldable split-deck lower chassis + hinge divider bar
+        if (resolvedSplitDeck) {
+            c.drawRect(0, splitY, cw, ch, deckBgPaint);
+            c.drawRect(0, splitY, cw, deckBarBottomY, deckBarPaint);
+            c.drawLine(0, splitY, cw, splitY, dividerPaint);
+            c.drawLine(0, deckBarBottomY, cw, deckBarBottomY, dividerPaint);
+            // Recessed stick well for tactile handheld look
+            c.drawCircle(stickBaseX, stickBaseY, stickRadius * 1.12f, wellPaint);
+        }
+
+        float baseAlpha = resolvedSplitDeck ? 0.96f : (overlayAlpha * 0.72f);
+        float activeAlpha = resolvedSplitDeck ? 1.0f : Math.min(1.0f, overlayAlpha + 0.18f);
+
+        // Virtual 8-way joystick
+        stickBasePaint.setColor(applyAlpha(0x1E243B, resolvedSplitDeck ? 0.95f : overlayAlpha * 0.55f));
+        stickStrokePaint.setColor(applyAlpha(0x7B6CF6, resolvedSplitDeck ? 0.95f : overlayAlpha * 0.85f));
+        stickKnobPaint.setColor(applyAlpha(0x9B8BFF, resolvedSplitDeck ? 0.96f : overlayAlpha * 0.90f));
+        c.drawCircle(stickBaseX, stickBaseY, stickRadius, stickBasePaint);
+        c.drawCircle(stickBaseX, stickBaseY, stickRadius, stickStrokePaint);
+
+        // Direction markers on joystick ring
+        stickDirPaint.setTextSize(Math.max(stickRadius * 0.24f, 18f));
+        int maskNow = touchInputMask;
+        drawDirMarker(c, "▲", stickBaseX, stickBaseY - stickRadius * 0.68f, (maskNow & NativeBridge.BIT_UP) != 0);
+        drawDirMarker(c, "▼", stickBaseX, stickBaseY + stickRadius * 0.78f, (maskNow & NativeBridge.BIT_DOWN) != 0);
+        drawDirMarker(c, "◀", stickBaseX - stickRadius * 0.72f, stickBaseY + stickRadius * 0.08f, (maskNow & NativeBridge.BIT_LEFT) != 0);
+        drawDirMarker(c, "▶", stickBaseX + stickRadius * 0.72f, stickBaseY + stickRadius * 0.08f, (maskNow & NativeBridge.BIT_RIGHT) != 0);
+
+        c.drawCircle(stickKnobX, stickKnobY, stickRadius * 0.40f, stickKnobPaint);
+
+        // Action & Deck buttons
+        btnStrokePaint.setColor(applyAlpha(0xFFFFFF, resolvedSplitDeck ? 0.55f : overlayAlpha * 0.65f));
+        for (TouchButton b : buttons) {
+            boolean isTurboActiveBtn = (b.actionId == 2 && turboEnabled);
+            boolean active = b.pressed || isTurboActiveBtn;
+            btnFillPaint.setColor(applyAlpha(active ? b.activeColor : b.fillColor, active ? activeAlpha : baseAlpha));
+
+            if (b.isRect) {
+                float rad = Math.min(b.rect.height() * 0.30f, 16f);
+                c.drawRoundRect(b.rect, rad, rad, btnFillPaint);
+                c.drawRoundRect(b.rect, rad, rad, btnStrokePaint);
+                btnTextPaint.setTextSize(Math.max(Math.min(b.rect.height() * 0.43f, b.rect.width() * 0.24f), 20f));
+                Paint.FontMetrics fm = btnTextPaint.getFontMetrics();
+                float ty = b.rect.centerY() - (fm.ascent + fm.descent) * 0.5f;
+                c.drawText(b.label, b.rect.centerX(), ty, btnTextPaint);
+
+                // Show turbo badge on shoulder L/R if enabled
+                if (turboEnabled && b.bit != 0 && (turboMask & b.bit) != 0) {
+                    drawTurboBadge(c, b.rect.right - 14f, b.rect.top + 14f, 15f);
+                }
+            } else {
+                c.drawCircle(b.cx, b.cy, b.r, btnFillPaint);
+                c.drawCircle(b.cx, b.cy, b.r, btnStrokePaint);
+                btnTextPaint.setTextSize(Math.max(b.r * 0.72f, 26f));
+                Paint.FontMetrics fm = btnTextPaint.getFontMetrics();
+                float ty = b.cy - (fm.ascent + fm.descent) * 0.5f;
+                c.drawText(b.label, b.cx, ty, btnTextPaint);
+
+                // Show glowing ⚡ badge on A/B/C/D buttons that have turbo enabled
+                if (turboEnabled && b.bit != 0 && (turboMask & b.bit) != 0) {
+                    float br = Math.max(b.r * 0.30f, 14f);
+                    drawTurboBadge(c, b.cx + b.r * 0.68f, b.cy - b.r * 0.68f, br);
+                }
+            }
+        }
+    }
+
+    private void drawDirMarker(Canvas c, String glyph, float x, float y, boolean lit) {
+        stickDirPaint.setColor(lit ? 0xFF00CEC9 : 0x889AA3C2);
+        c.drawText(glyph, x, y, stickDirPaint);
+    }
+
+    private void drawTurboBadge(Canvas c, float cx, float cy, float r) {
+        c.drawCircle(cx, cy, r, badgeBgPaint);
+        badgeTextPaint.setTextSize(r * 1.35f);
+        Paint.FontMetrics fm = badgeTextPaint.getFontMetrics();
+        float ty = cy - (fm.ascent + fm.descent) * 0.5f;
+        c.drawText("⚡", cx, ty, badgeTextPaint);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (!resolvedShowControls) return super.onTouchEvent(event);
+        int action = event.getActionMasked();
+        int idx = event.getActionIndex();
+        int pid = event.getPointerId(idx);
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                float x = event.getX(idx);
+                float y = event.getY(idx);
+                // First check UI action buttons (Menu / Turbo / Layout)
+                int uiActionIdx = findUiActionButtonAt(x, y);
+                if (uiActionIdx >= 0) {
+                    TouchButton b = buttons.get(uiActionIdx);
+                    if (b.actionId == 1) {
+                        if (callback != null) post(callback::onOpenMenu);
+                    } else if (b.actionId == 2) {
+                        if (callback != null) post(callback::onToggleTurboQuick);
+                    } else if (b.actionId == 3) {
+                        if (callback != null) post(callback::onCycleLayoutQuick);
+                    }
+                    return true;
+                }
+
+                float major = event.getTouchMajor(idx);
+                int hitBits = computeHitButtonIndicesMask(x, y, major);
+                if (hitBits != 0) {
+                    pointerToBtnBits.put(pid, hitBits);
+                } else if (stickPointerId == -1 && x < stickTouchZoneMaxX && y > stickTouchZoneMinY) {
+                    stickPointerId = pid;
+                    updateStick(x, y);
+                } else {
+                    // Track non-stick pointer even if starting slightly beside a button, so rolling onto A/B engages seamlessly
+                    pointerToBtnBits.put(pid, 0);
+                }
+                rebuildTouchMask();
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                int count = event.getPointerCount();
+                for (int i = 0; i < count; i++) {
+                    int p = event.getPointerId(i);
+                    float x = event.getX(i);
+                    float y = event.getY(i);
+                    if (p == stickPointerId) {
+                        updateStick(x, y);
+                    } else {
+                        // Never permanently drop a held finger during thumb-roll; continuously resolve all buttons under it!
+                        int hitBits = computeHitButtonIndicesMask(x, y, event.getTouchMajor(i));
+                        pointerToBtnBits.put(p, hitBits);
+                    }
+                }
+                rebuildTouchMask();
+                return true;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_POINTER_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    stickPointerId = -1;
+                    stickKnobX = stickBaseX;
+                    stickKnobY = stickBaseY;
+                    pointerToBtnBits.clear();
+                } else {
+                    if (pid == stickPointerId) {
+                        stickPointerId = -1;
+                        stickKnobX = stickBaseX;
+                        stickKnobY = stickBaseY;
+                    }
+                    pointerToBtnBits.delete(pid);
+                }
+                rebuildTouchMask();
+                return true;
+            }
+        }
+        return true;
+    }
+
+    private int findUiActionButtonAt(float x, float y) {
+        for (int i = 0; i < buttons.size(); i++) {
+            TouchButton b = buttons.get(i);
+            if (b.actionId != 0 && b.hit(x, y)) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Resolves ALL gameplay buttons touched or bridged by a single finger/thumb press.
+     * Supports flat-thumb / fat-finger simultaneous combos (A+B, C+D, A+C, B+D) as well as multi-finger presses!
+     */
+    private int computeHitButtonIndicesMask(float x, float y, float touchMajor) {
+        int mask = 0;
+        for (int i = 0; i < buttons.size(); i++) {
+            TouchButton b = buttons.get(i);
+            if (b.actionId != 0) continue;
+            if (b.isRect) {
+                if (b.hit(x, y)) {
+                    mask |= (1 << i);
+                }
+            } else {
+                // Include real thumb contact radius (capped cleanly) so pressing flat across A+B activates both
+                float padR = Math.min(b.r * 0.55f, Math.max(touchMajor * 0.42f, 0f));
+                float dx = x - b.cx;
+                float dy = y - b.cy;
+                float hr = b.r * 1.24f + padR;
+                if (dx * dx + dy * dy <= hr * hr) {
+                    mask |= (1 << i);
+                }
+            }
+        }
+
+        // Explicit arcade thumb-bridge corridor for adjacent face pairs: A+B (0,1), C+D (2,3), A+C (0,2), B+D (1,3)
+        if (buttons.size() >= 4) {
+            final int[][] pairs = {{0, 1}, {2, 3}, {0, 2}, {1, 3}};
+            for (int[] pair : pairs) {
+                TouchButton b1 = buttons.get(pair[0]);
+                TouchButton b2 = buttons.get(pair[1]);
+                if (isPointInBridge(x, y, b1, b2)) {
+                    mask |= (1 << pair[0]) | (1 << pair[1]);
+                }
+            }
+        }
+        return mask;
+    }
+
+    private static boolean isPointInBridge(float px, float py, TouchButton b1, TouchButton b2) {
+        float vx = b2.cx - b1.cx;
+        float vy = b2.cy - b1.cy;
+        float lenSq = vx * vx + vy * vy;
+        if (lenSq < 1f) return false;
+        float t = ((px - b1.cx) * vx + (py - b1.cy) * vy) / lenSq;
+        // Middle 56% corridor between the two button centers = intentional thumb straddle (e.g. A+B special!)
+        if (t < 0.22f || t > 0.78f) return false;
+        float projX = b1.cx + t * vx;
+        float projY = b1.cy + t * vy;
+        float distSq = (px - projX) * (px - projX) + (py - projY) * (py - projY);
+        float maxPerp = Math.max(b1.r, b2.r) * 0.92f;
+        return distSq <= maxPerp * maxPerp;
+    }
+
+    private void updateStick(float x, float y) {
+        float dx = x - stickBaseX;
+        float dy = y - stickBaseY;
+        float dist = (float) Math.hypot(dx, dy);
+        float maxDist = stickRadius * 0.85f;
+        if (dist > maxDist && dist > 0.001f) {
+            dx = dx / dist * maxDist;
+            dy = dy / dist * maxDist;
+        }
+        stickKnobX = stickBaseX + dx;
+        stickKnobY = stickBaseY + dy;
+    }
+
+    private void rebuildTouchMask() {
+        for (TouchButton b : buttons) b.pressed = false;
+        int combinedBtnBits = 0;
+        for (int i = 0; i < pointerToBtnBits.size(); i++) {
+            combinedBtnBits |= pointerToBtnBits.valueAt(i);
+        }
+        int mask = 0;
+        for (int i = 0; i < buttons.size(); i++) {
+            if ((combinedBtnBits & (1 << i)) != 0) {
+                TouchButton b = buttons.get(i);
+                b.pressed = true;
+                mask |= b.bit;
+            }
+        }
+        if (stickPointerId != -1) {
+            float dx = stickKnobX - stickBaseX;
+            float dy = stickKnobY - stickBaseY;
+            float dead = stickRadius * 0.22f;
+            if (dx < -dead) mask |= NativeBridge.BIT_LEFT;
+            if (dx > dead)  mask |= NativeBridge.BIT_RIGHT;
+            if (dy < -dead) mask |= NativeBridge.BIT_UP;
+            if (dy > dead)  mask |= NativeBridge.BIT_DOWN;
+        }
+        touchInputMask = mask;
+    }
+
+    private int mapKeyCode(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_W: return NativeBridge.BIT_UP;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_S: return NativeBridge.BIT_DOWN;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_A: return NativeBridge.BIT_LEFT;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_D: return NativeBridge.BIT_RIGHT;
+            case KeyEvent.KEYCODE_BUTTON_A:
+            case KeyEvent.KEYCODE_J: return NativeBridge.BIT_B;
+            case KeyEvent.KEYCODE_BUTTON_B:
+            case KeyEvent.KEYCODE_K: return NativeBridge.BIT_A;
+            case KeyEvent.KEYCODE_BUTTON_X:
+            case KeyEvent.KEYCODE_U: return NativeBridge.BIT_Y;
+            case KeyEvent.KEYCODE_BUTTON_Y:
+            case KeyEvent.KEYCODE_I: return NativeBridge.BIT_X;
+            case KeyEvent.KEYCODE_BUTTON_L1:
+            case KeyEvent.KEYCODE_O: return NativeBridge.BIT_L;
+            case KeyEvent.KEYCODE_BUTTON_R1:
+            case KeyEvent.KEYCODE_L: return NativeBridge.BIT_R;
+            case KeyEvent.KEYCODE_BUTTON_SELECT:
+            case KeyEvent.KEYCODE_1: return NativeBridge.BIT_SELECT;
+            case KeyEvent.KEYCODE_BUTTON_START:
+            case KeyEvent.KEYCODE_2: return NativeBridge.BIT_START;
+            default: return 0;
+        }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        int bit = mapKeyCode(keyCode);
+        if (bit != 0) {
+            hwKeyMask |= bit;
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        int bit = mapKeyCode(keyCode);
+        if (bit != 0) {
+            hwKeyMask &= ~bit;
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                && event.getAction() == MotionEvent.ACTION_MOVE) {
+            float x = event.getAxisValue(MotionEvent.AXIS_X);
+            float y = event.getAxisValue(MotionEvent.AXIS_Y);
+            float hx = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+            float hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            int m = 0;
+            if (x < -0.35f || hx < -0.5f) m |= NativeBridge.BIT_LEFT;
+            if (x > 0.35f  || hx > 0.5f)  m |= NativeBridge.BIT_RIGHT;
+            if (y < -0.35f || hy < -0.5f) m |= NativeBridge.BIT_UP;
+            if (y > 0.35f  || hy > 0.5f)  m |= NativeBridge.BIT_DOWN;
+            hwAxisMask = m;
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
+    }
+}

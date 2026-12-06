@@ -1,0 +1,22 @@
+# Rust build outputs
+/target
+/android/native/target
+
+# Packaged releases & Android intermediate builds
+/dist
+/android/build
+/android/*.keystore
+/android/native/.cargo/config.toml
+
+# Local runtime ROMs, BIOSes, saves, cheats, and downloaded binary cores
+/runtime/
+*.dll
+*.so
+*.dylib
+*.apk
+*.zip
+*.7z
+*.log
+*.part
+.DS_Store
+Thumbs.db

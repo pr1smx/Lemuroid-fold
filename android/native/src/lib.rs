@@ -1,0 +1,1335 @@
+pub mod audio;
+#[path = "../../../src/cheat/mod.rs"]
+pub mod cheat;
+pub mod config;
+pub mod libretro;
+pub mod net;
+
+use crate::audio::AudioRing;
+use crate::cheat::{CheatEntry, CheatManager};
+use crate::config::{
+    AndroidAppConfig, DEFAULT_CONTROL_PORT, DEFAULT_DISCOVERY_PORT, DEFAULT_NETPLAY_UDP_PORT,
+    GameNameDisplayMode, RuntimePaths,
+};
+use crate::libretro::catalog::{self, DiscoveredGame, InstalledCore};
+use crate::libretro::core::{LibretroCore, MAX_PLAYERS};
+use crate::net::client::{self, ClientCommand, ClientEvent, ClientHandle, DownloadProgress};
+use crate::net::discovery::{self, DiscoveredRoom, DiscoveryClient};
+use crate::net::host::{self, HostCommand, HostEvent, HostHandle, HostStartParams};
+use crate::net::protocol::{PlayerInfo, RoomBeacon, compress_state};
+use crate::net::rollback::RollbackEngine;
+use crate::net::rom_sync;
+use jni::JNIEnv;
+use jni::objects::{JClass, JIntArray, JShortArray, JString};
+use jni::sys::{jboolean, jint, jlong, jstring};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+enum SessionMode {
+    Solo,
+    Host {
+        handle: HostHandle,
+        rollback: RollbackEngine,
+        players: Vec<PlayerInfo>,
+        room_name: String,
+    },
+    Client {
+        handle: ClientHandle,
+        client_id: u32,
+        rollback: RollbackEngine,
+        players: Vec<PlayerInfo>,
+        room_name: String,
+        ping_ms: u32,
+        pending_cheats: BTreeMap<u64, Vec<CheatEntry>>,
+        last_resync_req: Instant,
+        last_resync_visual: Instant,
+    },
+}
+
+struct ActiveGame {
+    core: LibretroCore,
+    title: String,
+    rom_path: PathBuf,
+    core_id: String,
+    max_players: u8,
+    cheats: CheatManager,
+    mode: SessionMode,
+    frame_accumulator: f64,
+    last_tick: Instant,
+    fps_window_start: Instant,
+    fps_window_frames: u32,
+    measured_fps: f32,
+    turbo_hold_frames: [u32; 16],
+}
+
+struct ConnectingState {
+    handle: ClientHandle,
+    room_label: String,
+    status_text: String,
+    progress: Option<DownloadProgress>,
+}
+
+enum AppScreen {
+    Lobby,
+    Connecting(ConnectingState),
+    Playing(Box<ActiveGame>),
+}
+
+struct Engine {
+    rt: tokio::runtime::Runtime,
+    paths: RuntimePaths,
+    config: AndroidAppConfig,
+    installed_cores: Vec<InstalledCore>,
+    local_games: Vec<DiscoveredGame>,
+    discovered_rooms: Arc<Mutex<HashMap<u64, DiscoveredRoom>>>,
+    hosted_beacon: Arc<Mutex<Option<RoomBeacon>>>,
+    discovery_client: DiscoveryClient,
+    local_ips: Vec<String>,
+    screen: AppScreen,
+    toasts: Vec<String>,
+}
+
+static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
+static AUDIO_RING: OnceLock<Mutex<Option<AudioRing>>> = OnceLock::new();
+
+fn engine_lock() -> &'static Mutex<Option<Engine>> {
+    ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn audio_lock() -> &'static Mutex<Option<AudioRing>> {
+    AUDIO_RING.get_or_init(|| Mutex::new(None))
+}
+
+impl Engine {
+    fn new(native_lib_dir: PathBuf, data_dir: PathBuf, default_nick: &str) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("tokio runtime");
+
+        let paths = RuntimePaths::new(native_lib_dir, data_dir);
+        let config = paths.load_config(default_nick);
+        let installed_cores = catalog::scan_installed_cores(&paths.cores);
+        let active_roms = config.effective_roms_dir(&paths);
+        let local_games = catalog::scan_roms(&active_roms, &paths.system, &installed_cores);
+        let discovered_rooms = Arc::new(Mutex::new(HashMap::new()));
+        let hosted_beacon = Arc::new(Mutex::new(None));
+        let discovery_client = discovery::spawn_discovery_service(
+            rt.handle(),
+            DEFAULT_DISCOVERY_PORT,
+            Arc::clone(&discovered_rooms),
+            Arc::clone(&hosted_beacon),
+        );
+        let local_ips = discovery::local_lan_ip_strings();
+
+        Self {
+            rt,
+            paths,
+            config,
+            installed_cores,
+            local_games,
+            discovered_rooms,
+            hosted_beacon,
+            discovery_client,
+            local_ips,
+            screen: AppScreen::Lobby,
+            toasts: Vec::new(),
+        }
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toasts.push(msg.into());
+        if self.toasts.len() > 8 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn active_roms_dir(&self) -> PathBuf {
+        self.config.effective_roms_dir(&self.paths)
+    }
+
+    fn effective_paths(&self) -> RuntimePaths {
+        let mut p = self.paths.clone();
+        p.roms = self.active_roms_dir();
+        p
+    }
+
+    fn refresh_games(&mut self) {
+        self.installed_cores = catalog::scan_installed_cores(&self.paths.cores);
+        let roms_dir = self.active_roms_dir();
+        self.local_games = catalog::scan_roms(&roms_dir, &self.paths.system, &self.installed_cores);
+        self.local_ips = discovery::local_lan_ip_strings();
+    }
+
+    fn leave_current_game(&mut self, reason: &str) {
+        match std::mem::replace(&mut self.screen, AppScreen::Lobby) {
+            AppScreen::Lobby => {}
+            AppScreen::Connecting(c) => c.handle.leave(reason),
+            AppScreen::Playing(g) => {
+                match &g.mode {
+                    SessionMode::Host { handle, .. } => handle.stop(reason),
+                    SessionMode::Client { handle, .. } => handle.leave(reason),
+                    SessionMode::Solo => {}
+                }
+                drop(g);
+            }
+        }
+        *audio_lock().lock().unwrap() = None;
+    }
+
+    fn core_max_players(&self, core_id: &str) -> u8 {
+        self.installed_cores
+            .iter()
+            .find(|c| c.id == core_id)
+            .map(|c| c.max_players)
+            .unwrap_or(4)
+    }
+
+    fn resolve_title(&self, rom_path: &Path) -> String {
+        if let Some(g) = self.local_games.iter().find(|g| g.path == rom_path) {
+            return g.display_name(self.config.name_display_mode);
+        }
+        let stem = rom_path.file_stem().and_then(|s| s.to_str()).unwrap_or("Game");
+        match (
+            self.config.name_display_mode,
+            crate::libretro::names::lookup_builtin_arcade_name(&stem.to_lowercase()),
+        ) {
+            (GameNameDisplayMode::FileNameOnly, _) | (_, None) => stem.to_string(),
+            (GameNameDisplayMode::GameNameOnly, Some(n)) => n,
+            (GameNameDisplayMode::Both, Some(n)) => format!("{} [{}]", n, stem),
+        }
+    }
+
+    fn start_local_game(&mut self, rom_path: PathBuf, core_id: String, host_lan: bool, room_name_override: Option<String>) {
+        self.leave_current_game("切换游戏");
+        let core_path = catalog::core_library_path(&self.paths.cores, &core_id);
+        let title = self.resolve_title(&rom_path);
+        let max_players = self.core_max_players(&core_id);
+        let (ring, audio_prod) = AudioRing::create();
+
+        let mut core = match LibretroCore::load(
+            &core_id,
+            &core_path,
+            &rom_path,
+            &self.paths.system,
+            &self.paths.saves,
+            &self.config.nickname,
+            Some(audio_prod),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.toast(format!("启动失败: {}", e));
+                return;
+            }
+        };
+        *audio_lock().lock().unwrap() = Some(ring);
+
+        let mut cheats = CheatManager::default();
+        if cheats.try_autoload_for_rom(&self.paths.cheats, &rom_path) {
+            core.apply_cheats(&cheats.to_libretro_list());
+        }
+
+        let eff_paths = self.effective_paths();
+        let mode = if host_lan {
+            let room_name = room_name_override
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.config.room_name.clone());
+            self.config.room_name = room_name.clone();
+            match rom_sync::collect_required_files(&rom_path, &core_id, &eff_paths) {
+                Ok((primary_rel, hosted_files)) => {
+                    let params = HostStartParams {
+                        room_name: room_name.clone(),
+                        host_name: self.config.nickname.clone(),
+                        discovery_port: DEFAULT_DISCOVERY_PORT,
+                        control_port: DEFAULT_CONTROL_PORT,
+                        udp_port: DEFAULT_NETPLAY_UDP_PORT,
+                        core_id: core_id.clone(),
+                        game_title: title.clone(),
+                        primary_rom_rel_path: primary_rel,
+                        max_players,
+                        input_delay: 1,
+                        max_rollback: 12,
+                        hosted_files,
+                        shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
+                    };
+                    match host::start_host(self.rt.handle(), params) {
+                        Ok(handle) => {
+                            let port = handle.control_port;
+                            self.toast(format!("房间已创建 (TCP :{})，好友可直接发现加入！", port));
+                            let players = vec![PlayerInfo {
+                                client_id: 0,
+                                nickname: self.config.nickname.clone(),
+                                seat: Some(0),
+                                ping_ms: 0,
+                                is_host: true,
+                            }];
+                            SessionMode::Host {
+                                handle,
+                                rollback: RollbackEngine::new(true, 1, 12, Some(0)),
+                                players,
+                                room_name,
+                            }
+                        }
+                        Err(e) => {
+                            self.toast(format!("开房失败，转为单人模式: {}", e));
+                            SessionMode::Solo
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.toast(format!("扫描 ROM 依赖失败: {}", e));
+                    SessionMode::Solo
+                }
+            }
+        } else {
+            self.toast(format!("单人启动: {}", title));
+            SessionMode::Solo
+        };
+
+        let rel = eff_paths.relative_rom_path(&rom_path).unwrap_or_default();
+        self.config.record_recent_play(&rom_path, rel, title.clone(), core_id.clone());
+        let _ = self.paths.save_config(&self.config);
+
+        self.screen = AppScreen::Playing(Box::new(ActiveGame {
+            core,
+            title,
+            rom_path,
+            core_id,
+            max_players,
+            cheats,
+            mode,
+            frame_accumulator: 0.0,
+            last_tick: Instant::now(),
+            fps_window_start: Instant::now(),
+            fps_window_frames: 0,
+            measured_fps: 60.0,
+            turbo_hold_frames: [0; 16],
+        }));
+    }
+
+    fn join_room(&mut self, ip: IpAddr, port: u16, room_label: String) {
+        self.leave_current_game("加入其他房间");
+        let installed_ids: Vec<String> = self.installed_cores.iter().map(|c| c.id.clone()).collect();
+        let handle = client::connect_to_host(
+            self.rt.handle(),
+            ip,
+            port,
+            self.config.nickname.clone(),
+            installed_ids,
+            self.effective_paths(),
+            true,
+        );
+        self.screen = AppScreen::Connecting(ConnectingState {
+            handle,
+            room_label,
+            status_text: format!("正在连接 {}:{} ...", ip, port),
+            progress: None,
+        });
+    }
+
+    fn poll_connecting(&mut self) {
+        let mut transition: Option<AppScreen> = None;
+        let mut disconnect_msg: Option<String> = None;
+
+        if let AppScreen::Connecting(ref mut conn) = self.screen {
+            let mut events = Vec::new();
+            while let Ok(ev) = conn.handle.event_rx.try_recv() {
+                events.push(ev);
+            }
+            for ev in events {
+                match ev {
+                    ClientEvent::StatusText(s) => conn.status_text = s,
+                    ClientEvent::DownloadProgress(p) => conn.progress = Some(p),
+                    ClientEvent::Disconnected(msg) => {
+                        disconnect_msg = Some(msg);
+                        break;
+                    }
+                    ClientEvent::ReadyToPlay {
+                        client_id,
+                        room_name,
+                        core_id,
+                        game_title,
+                        local_rom_path,
+                        assigned_seat,
+                        max_players,
+                        input_delay,
+                        max_rollback,
+                        frame,
+                        raw_state,
+                        cheats,
+                        players,
+                        ..
+                    } => {
+                        let taken = std::mem::replace(&mut self.screen, AppScreen::Lobby);
+                        let handle = match taken {
+                            AppScreen::Connecting(c) => c.handle,
+                            _ => unreachable!(),
+                        };
+                        self.refresh_games();
+                        let core_path = catalog::core_library_path(&self.paths.cores, &core_id);
+                        let (ring, audio_prod) = AudioRing::create();
+                        match LibretroCore::load(
+                            &core_id,
+                            &core_path,
+                            &local_rom_path,
+                            &self.paths.system,
+                            &self.paths.saves,
+                            &self.config.nickname,
+                            Some(audio_prod),
+                        ) {
+                            Ok(mut core) => {
+                                *audio_lock().lock().unwrap() = Some(ring);
+                                if !raw_state.is_empty() {
+                                    if let Err(e) = core.unserialize_state(&raw_state) {
+                                        self.toast(format!("⚠ 初始快照同步失败: {}", e));
+                                    }
+                                }
+                                let mut cheat_mgr = CheatManager::default();
+                                cheat_mgr.entries = cheats;
+                                core.apply_cheats(&cheat_mgr.to_libretro_list());
+
+                                let mut rollback = RollbackEngine::new(
+                                    false,
+                                    input_delay,
+                                    max_rollback,
+                                    assigned_seat.map(|s| s as usize),
+                                );
+                                rollback.reset_to_snapshot(frame, assigned_seat.map(|s| s as usize));
+
+                                let eff_paths = self.effective_paths();
+                                let rel = eff_paths.relative_rom_path(&local_rom_path).unwrap_or_default();
+                                self.config.record_recent_play(&local_rom_path, rel, game_title.clone(), core_id.clone());
+                                let _ = self.paths.save_config(&self.config);
+
+                                let seat_str = assigned_seat.map(|s| format!("{}P", s + 1)).unwrap_or_else(|| "观战".into());
+                                self.toast(format!("已加入「{}」({}) — 座位 {}，按投币+开始即可出战！", room_name, game_title, seat_str));
+
+                                transition = Some(AppScreen::Playing(Box::new(ActiveGame {
+                                    core,
+                                    title: game_title,
+                                    rom_path: local_rom_path,
+                                    core_id,
+                                    max_players,
+                                    cheats: cheat_mgr,
+                                    mode: SessionMode::Client {
+                                        handle,
+                                        client_id,
+                                        rollback,
+                                        players,
+                                        room_name,
+                                        ping_ms: 0,
+                                        pending_cheats: BTreeMap::new(),
+                                        last_resync_req: Instant::now() - Duration::from_secs(10),
+                                        last_resync_visual: Instant::now() - Duration::from_secs(10),
+                                    },
+                                    frame_accumulator: 0.0,
+                                    last_tick: Instant::now(),
+                                    fps_window_start: Instant::now(),
+                                    fps_window_frames: 0,
+                                    measured_fps: 60.0,
+                                    turbo_hold_frames: [0; 16],
+                                })));
+                            }
+                            Err(e) => {
+                                handle.leave("客户端加载游戏失败");
+                                disconnect_msg = Some(format!("加载同步后的游戏失败: {}", e));
+                            }
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(next) = transition {
+            self.screen = next;
+        } else if let Some(msg) = disconnect_msg {
+            self.screen = AppScreen::Lobby;
+            self.toast(msg);
+        }
+    }
+
+    fn step_playing(&mut self, raw_input: u16, turbo_mask: u16, turbo_interval_ms: u16) -> u64 {
+        let mut disconnect_reason: Option<String> = None;
+        let mut client_game_changing: Option<String> = None;
+        let mut new_toasts: Vec<String> = Vec::new();
+        let mut frame_seq = 0u64;
+
+        if let AppScreen::Playing(ref mut game) = self.screen {
+            match &mut game.mode {
+                SessionMode::Solo => {}
+                SessionMode::Host { handle, rollback, players, .. } => {
+                    while let Ok(ev) = handle.event_rx.try_recv() {
+                        match ev {
+                            HostEvent::ClientConnected { nickname, .. } => {
+                                new_toasts.push(format!("{} 正在同步游戏文件...", nickname));
+                            }
+                            HostEvent::ClientRequestJoinSnapshot { client_id, nickname, desired_seat } => {
+                                let (compressed, crc) = match game.core.serialize_state() {
+                                    Ok(raw) => (compress_state(&raw).unwrap_or_default(), crc32fast::hash(&raw)),
+                                    Err(_) => (Vec::new(), 0),
+                                };
+                                let _ = handle.cmd_tx.send(HostCommand::SendJoinSnapshot {
+                                    client_id,
+                                    assigned_seat: desired_seat,
+                                    frame: rollback.current_frame,
+                                    compressed_state: compressed,
+                                    state_crc32: crc,
+                                    cheats: game.cheats.entries.clone(),
+                                });
+                                new_toasts.push(format!("{} 已加入战场！", nickname));
+                            }
+                            HostEvent::ClientRequestResync { client_id } => {
+                                if let Ok(raw) = game.core.serialize_state() {
+                                    let crc = crc32fast::hash(&raw);
+                                    if let Ok(comp) = compress_state(&raw) {
+                                        let _ = handle.cmd_tx.send(HostCommand::SendResyncSnapshot {
+                                            client_id,
+                                            frame: rollback.current_frame,
+                                            compressed_state: comp,
+                                            state_crc32: crc,
+                                        });
+                                    }
+                                }
+                            }
+                            HostEvent::ClientSeatChanged { old_seat, .. } => {
+                                if let Some(s) = old_seat { rollback.clear_seat(s as usize); }
+                            }
+                            HostEvent::ClientInputs { seat, inputs } => {
+                                rollback.ingest_client_inputs(seat, &inputs);
+                            }
+                            HostEvent::ClientDisconnected { nickname, freed_seat, reason, .. } => {
+                                if let Some(s) = freed_seat { rollback.clear_seat(s as usize); }
+                                new_toasts.push(format!("{} 已离开 ({})", nickname, reason));
+                            }
+                            HostEvent::PlayersChanged(new_players) => {
+                                let mut occ = [false; MAX_PLAYERS];
+                                for p in &new_players {
+                                    if let Some(s) = p.seat {
+                                        if (s as usize) < MAX_PLAYERS { occ[s as usize] = true; }
+                                    }
+                                    if p.is_host { rollback.local_seat = p.seat.map(|s| s as usize); }
+                                }
+                                rollback.has_remote_players = new_players.iter().any(|p| !p.is_host);
+                                rollback.set_occupied_seats(occ);
+                                *players = new_players;
+                            }
+                            HostEvent::Error(e) => new_toasts.push(e),
+                        }
+                    }
+                }
+                SessionMode::Client {
+                    handle, client_id, rollback, players, ping_ms, pending_cheats, last_resync_req, last_resync_visual, ..
+                } => {
+                    while let Ok(ev) = handle.event_rx.try_recv() {
+                        match ev {
+                            ClientEvent::HostFrameBundle { latest_frame, frames, state_check } => {
+                                let desync = rollback.ingest_host_bundle(latest_frame, &frames, state_check);
+                                let far_drift = latest_frame > rollback.current_frame + 12
+                                    || rollback.current_frame > latest_frame + 12;
+                                if (desync.is_some() || far_drift) && last_resync_req.elapsed() > Duration::from_millis(1200) {
+                                    *last_resync_req = Instant::now();
+                                    *last_resync_visual = Instant::now();
+                                    let _ = handle.cmd_tx.send(ClientCommand::RequestResync(desync.unwrap_or(rollback.current_frame)));
+                                }
+                            }
+                            ClientEvent::ResyncSnapshot { frame, raw_state } => {
+                                if !raw_state.is_empty() {
+                                    match game.core.unserialize_state(&raw_state) {
+                                        Ok(()) => {
+                                            rollback.reset_to_snapshot(frame, rollback.local_seat);
+                                            *last_resync_visual = Instant::now();
+                                        }
+                                        Err(e) => {
+                                            new_toasts.push(format!("⚠ 重同步快照失败: {}", e));
+                                        }
+                                    }
+                                }
+                            }
+                            ClientEvent::CheatsUpdated { apply_at_frame, cheats } => {
+                                pending_cheats.insert(apply_at_frame, cheats);
+                                new_toasts.push("主机已更新金手指".into());
+                            }
+                            ClientEvent::PlayersUpdated(new_players) => {
+                                for p in &new_players {
+                                    if p.client_id == *client_id {
+                                        rollback.local_seat = p.seat.map(|s| s as usize);
+                                    }
+                                }
+                                *players = new_players;
+                            }
+                            ClientEvent::PingUpdated(rtt) => *ping_ms = rtt,
+                            ClientEvent::GameChanging { game_title, .. } => {
+                                client_game_changing = Some(game_title);
+                                break;
+                            }
+                            ClientEvent::Disconnected(reason) => {
+                                disconnect_reason = Some(reason);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            let dt = now.duration_since(game.last_tick).as_secs_f64().min(0.1);
+            game.last_tick = now;
+
+            let target_fps = game.core.fps();
+            let frame_time = 1.0 / target_fps;
+            let smooth_60 = matches!(game.mode, SessionMode::Solo | SessionMode::Host { .. })
+                && (57.0..=62.5).contains(&target_fps)
+                && (0.0135..=0.0205).contains(&dt)
+                && game.frame_accumulator < frame_time * 1.5;
+            if smooth_60 {
+                game.frame_accumulator = frame_time;
+            } else {
+                game.frame_accumulator += dt;
+            }
+
+            let max_steps = match &game.mode {
+                SessionMode::Client { rollback, .. } => {
+                    let drift = rollback.client_frame_drift();
+                    if drift > 2 { 0 } else if drift < -2 { 3 } else { 2 }
+                }
+                _ => 2,
+            };
+
+            let period = (((turbo_interval_ms.clamp(33, 350) as f64) * target_fps / 1000.0).round() as u32).max(2);
+            let on_frames = (period / 2).max(1);
+
+            let mut steps = 0;
+            while game.frame_accumulator >= frame_time && steps < max_steps {
+                game.frame_accumulator -= frame_time;
+                steps += 1;
+
+                // Apply frame-accurate hold-to-turbo, while preserving simultaneous multi-button
+                // combos (e.g. A+B arcade special move!) so turbo off-frames never break A+B!
+                let mut local_mask = raw_input;
+                let face_combo_bits: u16 = (1 << 0) | (1 << 8) | (1 << 1) | (1 << 9); // B(A), A(B), Y(C), X(D)
+                let combo_pressed = (raw_input & face_combo_bits).count_ones() >= 2;
+                if turbo_mask != 0 {
+                    for bit in 0..16u32 {
+                        let f = 1u16 << bit;
+                        if (turbo_mask & f) == 0 {
+                            game.turbo_hold_frames[bit as usize] = 0;
+                            continue;
+                        }
+                        if (raw_input & f) != 0 {
+                            if combo_pressed && (f & face_combo_bits) != 0 {
+                                // Hold combo buttons solidly ON so A+B / C+D special moves trigger 100% reliably
+                                game.turbo_hold_frames[bit as usize] = 0;
+                            } else {
+                                let held = game.turbo_hold_frames[bit as usize];
+                                if (held % period) >= on_frames {
+                                    local_mask &= !f;
+                                }
+                                game.turbo_hold_frames[bit as usize] = held.wrapping_add(1);
+                            }
+                        } else {
+                            game.turbo_hold_frames[bit as usize] = 0;
+                        }
+                    }
+                }
+
+                match &mut game.mode {
+                    SessionMode::Solo => {
+                        game.core.run_frame([local_mask, 0, 0, 0], false);
+                    }
+                    SessionMode::Host { handle, rollback, .. } => {
+                        rollback.record_local_input(local_mask);
+                        let outcome = rollback.step_frame(&mut game.core);
+                        if rollback.has_remote_players {
+                            let sc = outcome.state_crc.map(|c| (outcome.frame, c));
+                            let (lf, frames, sc) = rollback.build_host_bundle(sc);
+                            let _ = handle.cmd_tx.send(HostCommand::BroadcastFrameBundle {
+                                latest_frame: lf,
+                                frames,
+                                state_check: sc,
+                            });
+                        }
+                    }
+                    SessionMode::Client { handle, client_id, rollback, pending_cheats, last_resync_req, last_resync_visual, .. } => {
+                        let cur = rollback.current_frame;
+                        let due: Vec<u64> = pending_cheats.range(..=cur).map(|(&f, _)| f).collect();
+                        for f in due {
+                            if let Some(ch) = pending_cheats.remove(&f) {
+                                game.cheats.entries = ch;
+                                game.core.apply_cheats(&game.cheats.to_libretro_list());
+                            }
+                        }
+                        if let Some(seat) = rollback.local_seat {
+                            if let Some((lf, win)) = rollback.record_local_input(local_mask) {
+                                let _ = handle.cmd_tx.send(ClientCommand::SendInput {
+                                    client_id: *client_id,
+                                    seat: seat as u8,
+                                    latest_frame: lf,
+                                    inputs: win,
+                                });
+                            }
+                        }
+                        let outcome = rollback.step_frame(&mut game.core);
+                        if let Some(df) = outcome.detected_desync_frame {
+                            if last_resync_req.elapsed() > Duration::from_millis(1200) {
+                                *last_resync_req = Instant::now();
+                                *last_resync_visual = Instant::now();
+                                let _ = handle.cmd_tx.send(ClientCommand::RequestResync(df));
+                            }
+                        }
+                    }
+                }
+                game.fps_window_frames += 1;
+            }
+            if game.frame_accumulator > frame_time * 3.0 {
+                game.frame_accumulator = 0.0;
+            }
+            let el = game.fps_window_start.elapsed().as_secs_f32();
+            if el >= 0.5 {
+                game.measured_fps = game.fps_window_frames as f32 / el;
+                game.fps_window_frames = 0;
+                game.fps_window_start = Instant::now();
+            }
+            if let Some(fb) = game.core.frame_buffer() {
+                frame_seq = fb.frame_seq;
+            }
+        }
+
+        for t in new_toasts {
+            self.toast(t);
+        }
+        if let Some(new_title) = client_game_changing {
+            let taken = std::mem::replace(&mut self.screen, AppScreen::Lobby);
+            if let AppScreen::Playing(game) = taken {
+                if let SessionMode::Client { handle, room_name, .. } = game.mode {
+                    drop(game.core);
+                    *audio_lock().lock().unwrap() = None;
+                    self.screen = AppScreen::Connecting(ConnectingState {
+                        handle,
+                        room_label: room_name,
+                        status_text: format!("主机已切换游戏至「{}」，正在拉取...", new_title),
+                        progress: None,
+                    });
+                }
+            }
+        } else if let Some(reason) = disconnect_reason {
+            self.leave_current_game("主机断开");
+            self.toast(reason);
+        }
+        frame_seq
+    }
+
+    fn status_json(&mut self) -> String {
+        if matches!(self.screen, AppScreen::Connecting(_)) {
+            self.poll_connecting();
+        }
+        #[derive(Serialize)]
+        struct RoomDto {
+            room_name: String,
+            host_name: String,
+            host_ip: String,
+            control_port: u16,
+            core_id: String,
+            game_title: String,
+            player_count: u8,
+            max_players: u8,
+        }
+        #[derive(Serialize)]
+        struct GameDto {
+            title: String,
+            file_stem: String,
+            path: String,
+            rel_path: String,
+            subdir: String,
+            folder_path: String,
+            core_id: String,
+            size_mb: f32,
+            favorite: bool,
+        }
+        #[derive(Serialize)]
+        struct CoreDto {
+            id: String,
+            name: String,
+            category: String,
+        }
+        #[derive(Serialize)]
+        struct ProgressDto {
+            file: String,
+            done: usize,
+            total: usize,
+            bytes_done: u64,
+            bytes_total: u64,
+        }
+        #[derive(Serialize)]
+        struct StatusDto {
+            mode: String,
+            nickname: String,
+            room_name: String,
+            display_mode: u8,
+            local_ips: Vec<String>,
+            roms_dir: String,
+            custom_rom_dir: String,
+            rooms: Vec<RoomDto>,
+            games: Vec<GameDto>,
+            cores: Vec<CoreDto>,
+            favorites: Vec<crate::config::GameRecord>,
+            recent_games: Vec<crate::config::GameRecord>,
+            connect_room: String,
+            connect_status: String,
+            progress: Option<ProgressDto>,
+            game_title: String,
+            core_id: String,
+            is_host: bool,
+            is_client: bool,
+            assigned_seat: i32,
+            max_players: u8,
+            fps: f32,
+            ping_ms: u32,
+            aspect_ratio: f32,
+            frame_width: usize,
+            frame_height: usize,
+            hud_text: String,
+            resyncing: bool,
+            players: Vec<PlayerInfo>,
+            cheats: Vec<CheatEntry>,
+            toasts: Vec<String>,
+        }
+
+        let rooms: Vec<RoomDto> = self
+            .discovered_rooms
+            .lock()
+            .map(|m| {
+                let mut list: Vec<RoomDto> = m
+                    .values()
+                    .map(|r| RoomDto {
+                        room_name: r.beacon.room_name.clone(),
+                        host_name: r.beacon.host_name.clone(),
+                        host_ip: r.host_ip.to_string(),
+                        control_port: r.beacon.control_port,
+                        core_id: r.beacon.core_id.clone(),
+                        game_title: r.beacon.game_title.clone(),
+                        player_count: r.beacon.player_count,
+                        max_players: r.beacon.max_players,
+                    })
+                    .collect();
+                list.sort_by(|a, b| a.room_name.cmp(&b.room_name));
+                list
+            })
+            .unwrap_or_default();
+
+        let dm = self.config.name_display_mode;
+        let games: Vec<GameDto> = self
+            .local_games
+            .iter()
+            .map(|g| GameDto {
+                title: g.display_name(dm),
+                file_stem: g.title.clone(),
+                path: g.path.to_string_lossy().to_string(),
+                rel_path: g.rel_path.clone(),
+                subdir: g.subdir.clone(),
+                folder_path: g.folder_path.clone(),
+                core_id: g.recommended_core.clone(),
+                size_mb: (g.size_bytes as f32) / 1048576.0,
+                favorite: self.config.is_favorite(&g.path, &g.rel_path),
+            })
+            .collect();
+
+        let cores: Vec<CoreDto> = self
+            .installed_cores
+            .iter()
+            .map(|c| CoreDto {
+                id: c.id.clone(),
+                name: c.display_name.clone(),
+                category: c.category.label().to_string(),
+            })
+            .collect();
+
+        let toasts = std::mem::take(&mut self.toasts);
+
+        let mut dto = StatusDto {
+            mode: "lobby".into(),
+            nickname: self.config.nickname.clone(),
+            room_name: self.config.room_name.clone(),
+            display_mode: match dm {
+                GameNameDisplayMode::Both => 0,
+                GameNameDisplayMode::GameNameOnly => 1,
+                GameNameDisplayMode::FileNameOnly => 2,
+            },
+            local_ips: self.local_ips.clone(),
+            roms_dir: self.active_roms_dir().to_string_lossy().to_string(),
+            custom_rom_dir: self.config.custom_rom_dir.clone().unwrap_or_default(),
+            rooms,
+            games,
+            cores,
+            favorites: self.config.favorites.clone(),
+            recent_games: self.config.recent_games.clone(),
+            connect_room: String::new(),
+            connect_status: String::new(),
+            progress: None,
+            game_title: String::new(),
+            core_id: String::new(),
+            is_host: false,
+            is_client: false,
+            assigned_seat: 0,
+            max_players: 4,
+            fps: 60.0,
+            ping_ms: 0,
+            aspect_ratio: 4.0 / 3.0,
+            frame_width: 0,
+            frame_height: 0,
+            hud_text: String::new(),
+            resyncing: false,
+            players: Vec::new(),
+            cheats: Vec::new(),
+            toasts,
+        };
+
+        match &self.screen {
+            AppScreen::Lobby => {}
+            AppScreen::Connecting(c) => {
+                dto.mode = "connecting".into();
+                dto.connect_room = c.room_label.clone();
+                dto.connect_status = c.status_text.clone();
+                dto.progress = c.progress.as_ref().map(|p| ProgressDto {
+                    file: p.current_file.clone(),
+                    done: p.files_done,
+                    total: p.files_total,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                });
+            }
+            AppScreen::Playing(g) => {
+                dto.mode = "playing".into();
+                dto.game_title = g.title.clone();
+                dto.core_id = g.core_id.clone();
+                dto.max_players = g.max_players;
+                dto.fps = g.measured_fps;
+                dto.aspect_ratio = g.core.aspect_ratio();
+                dto.cheats = g.cheats.entries.clone();
+                if let Some(fb) = g.core.frame_buffer() {
+                    dto.frame_width = fb.width;
+                    dto.frame_height = fb.height;
+                }
+                match &g.mode {
+                    SessionMode::Solo => {
+                        dto.assigned_seat = 0;
+                        dto.hud_text = format!("单人 | {} | {:.0} FPS", g.title, g.measured_fps);
+                    }
+                    SessionMode::Host { rollback, players, .. } => {
+                        dto.is_host = true;
+                        dto.assigned_seat = rollback.local_seat.map(|s| s as i32).unwrap_or(-1);
+                        dto.players = players.clone();
+                        let s = rollback.local_seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观战".into());
+                        dto.hud_text = format!("主机 {} | {} ({}/{}人) | {:.0} FPS", s, g.title, players.len(), g.max_players, g.measured_fps);
+                    }
+                    SessionMode::Client { rollback, players, ping_ms, last_resync_visual, .. } => {
+                        dto.is_client = true;
+                        dto.assigned_seat = rollback.local_seat.map(|s| s as i32).unwrap_or(-1);
+                        dto.players = players.clone();
+                        dto.ping_ms = *ping_ms;
+                        dto.resyncing = last_resync_visual.elapsed() < Duration::from_millis(1500);
+                        let s = rollback.local_seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观战".into());
+                        dto.hud_text = format!("联机 {} | {} ({}人) | {:.0} FPS | {}ms", s, g.title, players.len(), g.measured_fps, ping_ms);
+                    }
+                }
+            }
+        }
+
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".into())
+    }
+}
+
+fn jstr(env: &mut JNIEnv, s: JString) -> String {
+    env.get_string(&s).map(|v| v.into()).unwrap_or_default()
+}
+
+fn to_jstr(env: &mut JNIEnv, s: &str) -> jstring {
+    env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeInit(
+    mut env: JNIEnv,
+    _cls: JClass,
+    native_lib_dir: JString,
+    data_dir: JString,
+    default_nick: JString,
+) {
+    let lib_dir = PathBuf::from(jstr(&mut env, native_lib_dir));
+    let data = PathBuf::from(jstr(&mut env, data_dir));
+    let nick = jstr(&mut env, default_nick);
+    let mut guard = engine_lock().lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(Engine::new(lib_dir, data, &nick));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeGetStatusJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let json = if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.status_json()
+        } else {
+            "{}".into()
+        }
+    } else {
+        "{}".into()
+    };
+    to_jstr(&mut env, &json)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeTriggerScan(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.local_ips = discovery::local_lan_ip_strings();
+            eng.discovery_client.trigger_scan();
+            eng.toast("正在扫描局域网全部网段...");
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeRefreshGames(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.refresh_games();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeSetNickname(
+    mut env: JNIEnv,
+    _cls: JClass,
+    nick: JString,
+) {
+    let n = jstr(&mut env, nick);
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if !n.trim().is_empty() {
+                eng.config.nickname = n.trim().to_string();
+                let _ = eng.paths.save_config(&eng.config);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeSetDisplayMode(
+    _env: JNIEnv,
+    _cls: JClass,
+    mode: jint,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.config.name_display_mode = match mode {
+                1 => GameNameDisplayMode::GameNameOnly,
+                2 => GameNameDisplayMode::FileNameOnly,
+                _ => GameNameDisplayMode::Both,
+            };
+            let _ = eng.paths.save_config(&eng.config);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeSetCustomRomDir(
+    mut env: JNIEnv,
+    _cls: JClass,
+    dir_path: JString,
+) {
+    let raw = jstr(&mut env, dir_path);
+    let trimmed = raw.trim();
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if trimmed.is_empty() {
+                eng.config.custom_rom_dir = None;
+                let _ = eng.paths.save_config(&eng.config);
+                eng.refresh_games();
+                eng.toast("已恢复默认 ROM 目录 (runtime/roms)");
+            } else {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    eng.config.custom_rom_dir = Some(trimmed.to_string());
+                    let _ = eng.paths.save_config(&eng.config);
+                    eng.refresh_games();
+                    let cnt = eng.local_games.len();
+                    eng.toast(format!("已设定自定义 ROM 目录，共扫描到 {} 个游戏", cnt));
+                } else {
+                    eng.toast(format!("目录不可访问或不存在: {}", trimmed));
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeToggleFavorite(
+    mut env: JNIEnv,
+    _cls: JClass,
+    rom_path: JString,
+    core_id: JString,
+) {
+    let p = PathBuf::from(jstr(&mut env, rom_path));
+    let cid = jstr(&mut env, core_id);
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            let eff = eng.effective_paths();
+            let rel = eff.relative_rom_path(&p).unwrap_or_default();
+            let title = eng.resolve_title(&p);
+            let now_fav = eng.config.toggle_favorite(&p, rel, title.clone(), cid);
+            let _ = eng.paths.save_config(&eng.config);
+            eng.toast(if now_fav { format!("⭐ 已收藏: {}", title) } else { format!("已取消收藏: {}", title) });
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeStartLocalGame(
+    mut env: JNIEnv,
+    _cls: JClass,
+    rom_path: JString,
+    core_id: JString,
+    host_lan: jboolean,
+    room_name: JString,
+) {
+    let p = PathBuf::from(jstr(&mut env, rom_path));
+    let cid = jstr(&mut env, core_id);
+    let rname = jstr(&mut env, room_name);
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            let eff_core = if cid.trim().is_empty() {
+                let roms_dir = eng.active_roms_dir();
+                catalog::recommend_core_for_path(&p, &roms_dir, &eng.installed_cores)
+            } else {
+                cid
+            };
+            eng.start_local_game(p, eff_core, host_lan != 0, if rname.is_empty() { None } else { Some(rname) });
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeJoinRoom(
+    mut env: JNIEnv,
+    _cls: JClass,
+    host_ip: JString,
+    port: jint,
+    room_label: JString,
+) {
+    let ip_s = jstr(&mut env, host_ip);
+    let label = jstr(&mut env, room_label);
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            match ip_s.trim().parse::<IpAddr>() {
+                Ok(ip) => eng.join_room(ip, port.clamp(1, 65535) as u16, label),
+                Err(_) => eng.toast("请输入正确的 IPv4 地址"),
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeLeaveGame(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.leave_current_game("主动退出");
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeStepFrame(
+    _env: JNIEnv,
+    _cls: JClass,
+    input_mask: jint,
+    turbo_mask: jint,
+    turbo_interval_ms: jint,
+) -> jlong {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            return eng.step_playing(
+                (input_mask & 0xFFFF) as u16,
+                (turbo_mask & 0xFFFF) as u16,
+                turbo_interval_ms.clamp(33, 350) as u16,
+            ) as jlong;
+        }
+    }
+    0
+}
+
+/// Copies the current ARGB_8888 frame into `dst`. Returns `(width << 16) | height` or 0.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeCopyFrameArgb(
+    env: JNIEnv,
+    _cls: JClass,
+    dst: JIntArray,
+) -> jint {
+    let Ok(guard) = engine_lock().lock() else { return 0; };
+    let Some(ref eng) = *guard else { return 0; };
+    let AppScreen::Playing(ref g) = eng.screen else { return 0; };
+    let Some(fb) = g.core.frame_buffer() else { return 0; };
+    if fb.width == 0 || fb.height == 0 {
+        return 0;
+    }
+    let needed = fb.width * fb.height;
+    let Ok(dst_len) = env.get_array_length(&dst) else { return 0; };
+    if (dst_len as usize) < needed {
+        return -((needed as jint).max(1));
+    }
+    if env.set_int_array_region(&dst, 0, &fb.argb[..needed]).is_err() {
+        return 0;
+    }
+    (((fb.width as u32) << 16) | (fb.height as u32 & 0xFFFF)) as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativePullAudio(
+    env: JNIEnv,
+    _cls: JClass,
+    dst: JShortArray,
+) -> jint {
+    let Ok(len) = env.get_array_length(&dst) else { return 0; };
+    let n_max = (len as usize).min(4096);
+    let mut tmp = vec![0i16; n_max];
+    let pulled = if let Ok(mut g) = audio_lock().lock() {
+        if let Some(ref mut ring) = *g {
+            ring.pull(&mut tmp)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if pulled > 0 {
+        let _ = env.set_short_array_region(&dst, 0, &tmp[..pulled]);
+    }
+    pulled as jint
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeRequestSeat(
+    _env: JNIEnv,
+    _cls: JClass,
+    seat: jint,
+) {
+    let target = if seat < 0 || seat >= MAX_PLAYERS as jint { None } else { Some(seat as u8) };
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref mut g) = eng.screen {
+                match &g.mode {
+                    SessionMode::Host { handle, .. } => {
+                        let _ = handle.cmd_tx.send(HostCommand::SetHostSeat(target));
+                    }
+                    SessionMode::Client { handle, .. } => {
+                        let _ = handle.cmd_tx.send(ClientCommand::RequestSeatChange(target));
+                    }
+                    SessionMode::Solo => {}
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeResetGame(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref mut g) = eng.screen {
+                if !matches!(g.mode, SessionMode::Client { .. }) {
+                    g.core.reset();
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeRequestResync(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref g) = eng.screen {
+                if let SessionMode::Client { handle, rollback, .. } = &g.mode {
+                    let _ = handle.cmd_tx.send(ClientCommand::RequestResync(rollback.current_frame));
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeAddCheat(
+    mut env: JNIEnv,
+    _cls: JClass,
+    desc: JString,
+    code: JString,
+) {
+    let d = jstr(&mut env, desc);
+    let c = jstr(&mut env, code);
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref mut g) = eng.screen {
+                if !matches!(g.mode, SessionMode::Client { .. }) {
+                    g.cheats.add_cheat(d, c, true);
+                    sync_cheats(g);
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeToggleCheat(
+    _env: JNIEnv,
+    _cls: JClass,
+    index: jint,
+    enabled: jboolean,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref mut g) = eng.screen {
+                if !matches!(g.mode, SessionMode::Client { .. }) {
+                    if let Some(entry) = g.cheats.entries.get_mut(index as usize) {
+                        entry.enabled = enabled != 0;
+                        sync_cheats(g);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn sync_cheats(g: &mut ActiveGame) {
+    g.core.apply_cheats(&g.cheats.to_libretro_list());
+    if let SessionMode::Host { handle, rollback, .. } = &g.mode {
+        let _ = handle.cmd_tx.send(HostCommand::BroadcastCheats {
+            apply_at_frame: rollback.current_frame,
+            cheats: g.cheats.entries.clone(),
+        });
+    }
+}

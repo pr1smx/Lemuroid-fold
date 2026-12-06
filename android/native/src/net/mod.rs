@@ -1,0 +1,12 @@
+#[path = "../../../../src/net/client.rs"]
+pub mod client;
+#[path = "../../../../src/net/discovery.rs"]
+pub mod discovery;
+#[path = "../../../../src/net/host.rs"]
+pub mod host;
+#[path = "../../../../src/net/protocol.rs"]
+pub mod protocol;
+#[path = "../../../../src/net/rollback.rs"]
+pub mod rollback;
+#[path = "../../../../src/net/rom_sync.rs"]
+pub mod rom_sync;

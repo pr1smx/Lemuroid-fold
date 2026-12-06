@@ -1,0 +1,443 @@
+use crate::libretro::core::{LibretroCore, MAX_PLAYERS};
+use std::collections::BTreeMap;
+
+const INPUT_REDUNDANCY_WINDOW: u64 = 10;
+pub const STATE_CHECK_INTERVAL_FRAMES: u64 = 60;
+/// Cores whose savestate exceeds 4MB (e.g. PS1 / massive arcade boards) skip per-frame
+/// snapshot copies to preserve full 60fps speed, using delay-based sync + periodic resync instead.
+const MAX_PER_FRAME_ROLLBACK_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct StepOutcome {
+    pub frame: u64,
+    pub inputs: [u16; MAX_PLAYERS],
+    pub state_crc: Option<u32>,
+    pub did_rollback: bool,
+    pub detected_desync_frame: Option<u64>,
+}
+
+pub struct RollbackEngine {
+    pub is_host: bool,
+    pub current_frame: u64,
+    pub input_delay: u64,
+    pub max_rollback: u64,
+    pub local_seat: Option<usize>,
+
+    /// State snapshot saved BEFORE simulating frame `f`
+    snapshots: BTreeMap<u64, Vec<u8>>,
+    /// Recycled snapshot buffers to eliminate per-frame multi-MB heap allocations
+    snapshot_pool: Vec<Vec<u8>>,
+    /// Whether any remote player is currently in the session (skip snapshots when solo hosting!)
+    pub has_remote_players: bool,
+    /// Inputs actually used when simulating frame `f`
+    simulated_inputs: BTreeMap<u64, [u16; MAX_PLAYERS]>,
+    /// Host-side: authoritative inputs per seat per frame
+    seat_confirmed: [BTreeMap<u64, u16>; MAX_PLAYERS],
+    /// Client-side: authoritative full 4-player inputs from host
+    host_confirmed: BTreeMap<u64, [u16; MAX_PLAYERS]>,
+    /// Recent local inputs for UDP redundant retransmission
+    local_history: BTreeMap<u64, u16>,
+    /// Last known input per seat (for prediction)
+    last_known: [u16; MAX_PLAYERS],
+    /// Active seats (occupied by players); unoccupied seats are forced to 0
+    occupied_seats: [bool; MAX_PLAYERS],
+    /// Local state CRCs recorded at check frames
+    local_crcs: BTreeMap<u64, u32>,
+    /// Host state CRCs received from Host (cached so even if client is 1-5 frames behind,
+    /// mismatch is still detected the instant client reaches that check frame!)
+    host_crcs: BTreeMap<u64, u32>,
+
+    pub latest_host_frame: u64,
+    pub rollback_count: u64,
+    pub desync_count: u64,
+}
+
+impl RollbackEngine {
+    pub fn new(is_host: bool, input_delay: u8, max_rollback: u8, local_seat: Option<usize>) -> Self {
+        let mut occupied = [false; MAX_PLAYERS];
+        if let Some(s) = local_seat {
+            if s < MAX_PLAYERS {
+                occupied[s] = true;
+            }
+        }
+        Self {
+            is_host,
+            current_frame: 0,
+            input_delay: input_delay as u64,
+            max_rollback: (max_rollback as u64).clamp(1, 20),
+            local_seat,
+            snapshots: BTreeMap::new(),
+            snapshot_pool: Vec::new(),
+            has_remote_players: !is_host,
+            simulated_inputs: BTreeMap::new(),
+            seat_confirmed: Default::default(),
+            host_confirmed: BTreeMap::new(),
+            local_history: BTreeMap::new(),
+            last_known: [0; MAX_PLAYERS],
+            occupied_seats: occupied,
+            local_crcs: BTreeMap::new(),
+            host_crcs: BTreeMap::new(),
+            latest_host_frame: 0,
+            rollback_count: 0,
+            desync_count: 0,
+        }
+    }
+
+    /// Resets frame timeline after loading a late-join or resync snapshot.
+    pub fn reset_to_snapshot(&mut self, frame: u64, local_seat: Option<usize>) {
+        self.current_frame = frame;
+        self.latest_host_frame = frame;
+        self.local_seat = local_seat;
+        self.snapshots.clear();
+        self.simulated_inputs.clear();
+        for m in &mut self.seat_confirmed {
+            m.clear();
+        }
+        self.host_confirmed.clear();
+        self.local_history.clear();
+        self.local_crcs.clear();
+        self.host_crcs.clear();
+        self.last_known = [0; MAX_PLAYERS];
+    }
+
+    pub fn set_occupied_seats(&mut self, occupied: [bool; MAX_PLAYERS]) {
+        for s in 0..MAX_PLAYERS {
+            if !occupied[s] && self.occupied_seats[s] {
+                self.clear_seat(s);
+            }
+        }
+        self.occupied_seats = occupied;
+    }
+
+    /// Immediately zeros out a disconnected or vacated player seat to prevent stuck keys.
+    pub fn clear_seat(&mut self, seat: usize) {
+        if seat >= MAX_PLAYERS {
+            return;
+        }
+        self.last_known[seat] = 0;
+        self.occupied_seats[seat] = false;
+        // Also zero out future queued inputs for that seat
+        let cur = self.current_frame;
+        self.seat_confirmed[seat].retain(|&f, _| f < cur);
+    }
+
+    /// Records the local player's raw input for `current_frame + input_delay`.
+    /// Returns `(target_frame, redundant_window)` to send over UDP (for clients).
+    pub fn record_local_input(&mut self, raw_mask: u16) -> Option<(u64, Vec<(u64, u16)>)> {
+        let seat = self.local_seat?;
+        if seat >= MAX_PLAYERS {
+            return None;
+        }
+        let target_frame = self.current_frame + self.input_delay;
+        self.local_history.insert(target_frame, raw_mask);
+        self.seat_confirmed[seat].insert(target_frame, raw_mask);
+        self.last_known[seat] = raw_mask;
+        self.occupied_seats[seat] = true;
+
+        // Build redundant sliding window for UDP packet
+        let start = target_frame.saturating_sub(INPUT_REDUNDANCY_WINDOW - 1);
+        let window: Vec<(u64, u16)> = self
+            .local_history
+            .range(start..=target_frame)
+            .map(|(&f, &m)| (f, m))
+            .collect();
+        Some((target_frame, window))
+    }
+
+    /// Host receives a client's redundant input packet (via UDP or TCP_NODELAY).
+    /// Never drops live controls even if the client is momentarily behind after loading the core!
+    pub fn ingest_client_inputs(&mut self, seat: usize, inputs: &[(u64, u16)]) {
+        if seat >= MAX_PLAYERS || inputs.is_empty() {
+            return;
+        }
+        self.occupied_seats[seat] = true;
+        let mut applied_any = false;
+        let mut latest_mask = 0u16;
+        let mut latest_frame = 0u64;
+
+        for &(frame, mask) in inputs {
+            if frame >= latest_frame {
+                latest_frame = frame;
+                latest_mask = mask;
+            }
+            // Skip truly ancient frames outside rollback window
+            if frame + self.max_rollback < self.current_frame {
+                continue;
+            }
+            self.seat_confirmed[seat].entry(frame).or_insert(mask);
+            applied_any = true;
+            if frame >= self.current_frame.saturating_sub(1) {
+                self.last_known[seat] = mask;
+            }
+        }
+
+        // If the client's clock was behind our rollback window (e.g. just finished loading core),
+        // map its latest live button state directly onto our current frame so controls NEVER go dead!
+        if !applied_any {
+            let target = self.current_frame + self.input_delay;
+            self.seat_confirmed[seat].insert(target, latest_mask);
+            self.last_known[seat] = latest_mask;
+        }
+    }
+
+    /// Client receives authoritative frame bundle from Host.
+    /// Returns `Some(frame)` if a state CRC desync was detected and resync should be requested.
+    pub fn ingest_host_bundle(
+        &mut self,
+        latest_host_frame: u64,
+        frames: &[(u64, [u16; MAX_PLAYERS])],
+        state_check: Option<(u64, u32)>,
+    ) -> Option<u64> {
+        if latest_host_frame > self.latest_host_frame {
+            self.latest_host_frame = latest_host_frame;
+        }
+        for &(frame, arr) in frames {
+            if frame + self.max_rollback < self.current_frame {
+                continue;
+            }
+            self.host_confirmed.insert(frame, arr);
+            for s in 0..MAX_PLAYERS {
+                if self.local_seat != Some(s) {
+                    self.last_known[s] = arr[s];
+                }
+            }
+        }
+
+        if let Some((check_frame, host_crc)) = state_check {
+            self.host_crcs.insert(check_frame, host_crc);
+            if let Some(&local_crc) = self.local_crcs.get(&check_frame) {
+                if local_crc != host_crc {
+                    self.desync_count += 1;
+                    tracing::warn!(
+                        "检测到帧 {} 状态分叉 (local={:#x}, host={:#x})，准备请求重同步",
+                        check_frame,
+                        local_crc,
+                        host_crc
+                    );
+                    return Some(check_frame);
+                }
+            }
+        }
+        None
+    }
+
+    /// Host builds the redundant recent frame bundle to broadcast over UDP.
+    pub fn build_host_bundle(&self, latest_crc: Option<(u64, u32)>) -> (u64, Vec<(u64, [u16; MAX_PLAYERS])>, Option<(u64, u32)>) {
+        let last_sim = self.current_frame.saturating_sub(1);
+        let start = last_sim.saturating_sub(INPUT_REDUNDANCY_WINDOW - 1);
+        let frames: Vec<(u64, [u16; MAX_PLAYERS])> = self
+            .simulated_inputs
+            .range(start..=last_sim)
+            .map(|(&f, &arr)| (f, arr))
+            .collect();
+        (last_sim, frames, latest_crc)
+    }
+
+    /// Client drift relative to host: positive = client ahead, negative = client behind.
+    pub fn client_frame_drift(&self) -> i64 {
+        self.current_frame as i64 - (self.latest_host_frame as i64 + self.input_delay as i64)
+    }
+
+    fn resolve_inputs_for_frame(&self, frame: u64) -> [u16; MAX_PLAYERS] {
+        if !self.is_host {
+            if let Some(&arr) = self.host_confirmed.get(&frame) {
+                return arr;
+            }
+            let mut out = self.last_known;
+            if let Some(seat) = self.local_seat {
+                if seat < MAX_PLAYERS {
+                    if let Some(&m) = self.seat_confirmed[seat].get(&frame) {
+                        out[seat] = m;
+                    }
+                }
+            }
+            return out;
+        }
+
+        let mut out = [0u16; MAX_PLAYERS];
+        for s in 0..MAX_PLAYERS {
+            if !self.occupied_seats[s] {
+                out[s] = 0;
+                continue;
+            }
+            if let Some(&m) = self.seat_confirmed[s].get(&frame) {
+                out[s] = m;
+            } else if let Some(prev) = frame
+                .checked_sub(1)
+                .and_then(|pf| self.simulated_inputs.get(&pf))
+            {
+                out[s] = prev[s];
+            } else {
+                out[s] = self.last_known[s];
+            }
+        }
+        out
+    }
+
+    fn find_earliest_mismatch(&self) -> Option<u64> {
+        let min_frame = self.current_frame.saturating_sub(self.max_rollback);
+        for (&f, &sim_arr) in self.simulated_inputs.range(min_frame..self.current_frame) {
+            let expected = self.resolve_inputs_for_frame(f);
+            if expected != sim_arr && self.snapshots.contains_key(&f) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Executes rollback if any past frame's confirmed input differed from prediction,
+    /// then advances the core by 1 frame.
+    pub fn step_frame(&mut self, core: &mut LibretroCore) -> StepOutcome {
+        let mut did_rollback = false;
+
+        // 1. Rollback & re-simulate if mispredicted (only when remote players exist)
+        if self.has_remote_players {
+            if let Some(earliest) = self.find_earliest_mismatch() {
+                if let Some(snap) = self.snapshots.get(&earliest).cloned() {
+                    if core.unserialize_state(&snap).is_ok() {
+                        did_rollback = true;
+                        self.rollback_count += 1;
+                        for f in earliest..self.current_frame {
+                            if let Some(buf) = self.snapshots.get_mut(&f) {
+                                let _ = core.serialize_state_into(buf);
+                            } else {
+                                let mut buf = self.snapshot_pool.pop().unwrap_or_default();
+                                if core.serialize_state_into(&mut buf).is_ok() {
+                                    self.snapshots.insert(f, buf);
+                                } else {
+                                    self.snapshot_pool.push(buf);
+                                }
+                            }
+                            let inputs = self.resolve_inputs_for_frame(f);
+                            core.run_frame(inputs, true);
+                            self.simulated_inputs.insert(f, inputs);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Save pre-frame snapshot ONLY when remote players exist and state size is lightweight
+        let f = self.current_frame;
+        let need_crc = self.has_remote_players && f > 0 && f % STATE_CHECK_INTERVAL_FRAMES == 0;
+        let state_size = if self.has_remote_players {
+            core.serialize_size()
+        } else {
+            0
+        };
+        let can_per_frame_rollback =
+            self.has_remote_players && state_size > 0 && state_size <= MAX_PER_FRAME_ROLLBACK_BYTES;
+
+        let state_crc = if can_per_frame_rollback {
+            let mut buf = self.snapshot_pool.pop().unwrap_or_default();
+            if core.serialize_state_into(&mut buf).is_ok() {
+                let crc = if need_crc {
+                    let c = crc32fast::hash(&buf);
+                    self.local_crcs.insert(f, c);
+                    Some(c)
+                } else {
+                    None
+                };
+                self.snapshots.insert(f, buf);
+                crc
+            } else {
+                self.snapshot_pool.push(buf);
+                None
+            }
+        } else if need_crc && state_size > 0 {
+            let mut buf = self.snapshot_pool.pop().unwrap_or_default();
+            let crc = if core.serialize_state_into(&mut buf).is_ok() {
+                let c = crc32fast::hash(&buf);
+                self.local_crcs.insert(f, c);
+                Some(c)
+            } else {
+                None
+            };
+            self.snapshot_pool.push(buf);
+            crc
+        } else {
+            None
+        };
+
+        let mut detected_desync_frame = None;
+        if !self.is_host {
+            if let Some(lc) = state_crc {
+                if let Some(&hc) = self.host_crcs.get(&f) {
+                    if lc != hc {
+                        self.desync_count += 1;
+                        tracing::warn!(
+                            "客户端追帧到达帧 {} 时检测到状态分叉 (local={:#x}, host={:#x})，立即请求重同步",
+                            f,
+                            lc,
+                            hc
+                        );
+                        detected_desync_frame = Some(f);
+                    }
+                }
+            }
+        }
+
+        // 3. Advance current frame
+        let inputs = self.resolve_inputs_for_frame(f);
+        core.run_frame(inputs, false);
+        self.simulated_inputs.insert(f, inputs);
+        self.current_frame += 1;
+
+        // 4. Prune old history & recycle snapshot buffers back into the pool
+        let keep_from = self.current_frame.saturating_sub(self.max_rollback + 8);
+        let old_keys: Vec<u64> = self
+            .snapshots
+            .range(..keep_from)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in old_keys {
+            if let Some(buf) = self.snapshots.remove(&k) {
+                if self.snapshot_pool.len() < 24 {
+                    self.snapshot_pool.push(buf);
+                }
+            }
+        }
+        self.simulated_inputs.retain(|&k, _| k >= keep_from);
+        self.host_confirmed.retain(|&k, _| k >= keep_from);
+        self.local_history.retain(|&k, _| k >= keep_from);
+        for m in &mut self.seat_confirmed {
+            m.retain(|&k, _| k >= keep_from);
+        }
+        let crc_keep = self
+            .current_frame
+            .saturating_sub(STATE_CHECK_INTERVAL_FRAMES * 4);
+        self.local_crcs.retain(|&k, _| k >= crc_keep);
+        self.host_crcs.retain(|&k, _| k >= crc_keep);
+
+        StepOutcome {
+            frame: f,
+            inputs,
+            state_crc,
+            did_rollback,
+            detected_desync_frame,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_seat_zeros_stuck_keys() {
+        let mut rb = RollbackEngine::new(true, 1, 8, Some(0));
+        rb.ingest_client_inputs(1, &[(0, 0x00FF), (1, 0x00FF)]);
+        assert_eq!(rb.resolve_inputs_for_frame(1)[1], 0x00FF);
+        rb.clear_seat(1);
+        assert_eq!(rb.resolve_inputs_for_frame(1)[1], 0);
+    }
+
+    #[test]
+    fn behind_client_inputs_still_apply_to_live_host_frame() {
+        let mut rb = RollbackEngine::new(true, 1, 8, Some(0));
+        rb.current_frame = 200;
+        // Client just finished loading core and sends frame 120 (80 frames behind)
+        rb.ingest_client_inputs(1, &[(119, 0x0004), (120, 0x0008)]);
+        assert_eq!(rb.resolve_inputs_for_frame(201)[1], 0x0008);
+    }
+}
