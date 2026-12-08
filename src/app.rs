@@ -386,6 +386,11 @@ impl LanRetroApp {
                     } else {
                         self.config.room_name.clone()
                     };
+                    let eff_delay = if matches!(core_id.as_str(), "pcsx_rearmed" | "mednafen_psx") {
+                        self.config.input_delay_frames.max(2)
+                    } else {
+                        self.config.input_delay_frames
+                    };
                     let params = HostStartParams {
                         room_name: room_name.clone(),
                         host_name: self.config.nickname.clone(),
@@ -396,7 +401,7 @@ impl LanRetroApp {
                         game_title: title.clone(),
                         primary_rom_rel_path: primary_rel,
                         max_players,
-                        input_delay: self.config.input_delay_frames,
+                        input_delay: eff_delay,
                         max_rollback: self.config.max_rollback_frames,
                         hosted_files,
                         shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
@@ -419,7 +424,7 @@ impl LanRetroApp {
                                 handle,
                                 rollback: RollbackEngine::new(
                                     true,
-                                    self.config.input_delay_frames,
+                                    eff_delay,
                                     self.config.max_rollback_frames,
                                     Some(0),
                                 ),

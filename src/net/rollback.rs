@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 
 const INPUT_REDUNDANCY_WINDOW: u64 = 10;
 pub const STATE_CHECK_INTERVAL_FRAMES: u64 = 60;
-/// Cores whose savestate exceeds 4MB (e.g. PS1 / massive arcade boards) skip per-frame
-/// snapshot copies to preserve full 60fps speed, using delay-based sync + periodic resync instead.
-const MAX_PER_FRAME_ROLLBACK_BYTES: usize = 4 * 1024 * 1024;
+/// Cores whose savestate exceeds 6MB skip per-frame snapshot copies to preserve 60fps
+/// speed; PCSX ReARMed (~4.25MB, ~1.9ms serialize) fits comfortably inside rollback!
+const MAX_PER_FRAME_ROLLBACK_BYTES: usize = 6 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct StepOutcome {
@@ -262,12 +262,10 @@ impl RollbackEngine {
             }
             if let Some(&m) = self.seat_confirmed[s].get(&frame) {
                 out[s] = m;
-            } else if let Some(prev) = frame
-                .checked_sub(1)
-                .and_then(|pf| self.simulated_inputs.get(&pf))
-            {
-                out[s] = prev[s];
             } else {
+                // Always predict using the latest confirmed live input for this seat
+                // (never stale simulated_inputs[frame - 1], which would freeze 2P at 0
+                // whenever per-frame rollback is skipped on very large savestates!).
                 out[s] = self.last_known[s];
             }
         }
@@ -332,7 +330,11 @@ impl RollbackEngine {
             let mut buf = self.snapshot_pool.pop().unwrap_or_default();
             if core.serialize_state_into(&mut buf).is_ok() {
                 let crc = if need_crc {
-                    let c = crc32fast::hash(&buf);
+                    // Prefer deterministic System RAM CRC (e.g. PS1 2MB RAM) to avoid false
+                    // desyncs from non-deterministic savestate header/SPU padding bytes!
+                    let c = core
+                        .system_ram_crc32()
+                        .unwrap_or_else(|| crc32fast::hash(&buf));
                     self.local_crcs.insert(f, c);
                     Some(c)
                 } else {
@@ -345,15 +347,21 @@ impl RollbackEngine {
                 None
             }
         } else if need_crc && state_size > 0 {
-            let mut buf = self.snapshot_pool.pop().unwrap_or_default();
-            let crc = if core.serialize_state_into(&mut buf).is_ok() {
-                let c = crc32fast::hash(&buf);
+            let crc = if let Some(c) = core.system_ram_crc32() {
                 self.local_crcs.insert(f, c);
                 Some(c)
             } else {
-                None
+                let mut buf = self.snapshot_pool.pop().unwrap_or_default();
+                let res = if core.serialize_state_into(&mut buf).is_ok() {
+                    let c = crc32fast::hash(&buf);
+                    self.local_crcs.insert(f, c);
+                    Some(c)
+                } else {
+                    None
+                };
+                self.snapshot_pool.push(buf);
+                res
             };
-            self.snapshot_pool.push(buf);
             crc
         } else {
             None
@@ -439,5 +447,19 @@ mod tests {
         // Client just finished loading core and sends frame 120 (80 frames behind)
         rb.ingest_client_inputs(1, &[(119, 0x0004), (120, 0x0008)]);
         assert_eq!(rb.resolve_inputs_for_frame(201)[1], 0x0008);
+    }
+
+    #[test]
+    fn late_client_input_by_one_frame_still_applies_without_rollback() {
+        let mut rb = RollbackEngine::new(true, 1, 12, Some(0));
+        rb.current_frame = 500;
+        rb.simulated_inputs.insert(499, [0, 0, 0, 0]);
+        // Client is 1 frame behind Host (sends frame 499 when Host is already about to run 500)
+        rb.ingest_client_inputs(1, &[(498, 0), (499, 0x0008)]);
+        assert_eq!(
+            rb.resolve_inputs_for_frame(500)[1],
+            0x0008,
+            "Host must apply 2P's latest live input instead of locking to stale simulated_inputs[499]=0"
+        );
     }
 }

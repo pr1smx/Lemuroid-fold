@@ -132,6 +132,18 @@ impl HostState {
         let to_cstr = |p: &Path| {
             path_to_utf8_cstring(p).unwrap_or_else(|_| CString::new(".").unwrap())
         };
+        let mut variables = HashMap::new();
+        // Force deterministic, netplay-safe defaults for PCSX ReARMed before the core
+        // registers its own defaults via SET_CORE_OPTIONS_V2 (which skips existing keys).
+        for (k, v) in [
+            ("pcsx_rearmed_gpu_thread_rendering", "disabled"),
+            ("pcsx_rearmed_frameskip_type", "disabled"),
+            ("pcsx_rearmed_multitap", "disabled"),
+        ] {
+            if let Ok(cv) = CString::new(v) {
+                variables.insert(k.to_string(), cv);
+            }
+        }
         Self {
             pixel_format: RETRO_PIXEL_FORMAT_0RGB1555,
             rotation: 0,
@@ -140,7 +152,7 @@ impl HostState {
             core_path: to_cstr(core_path),
             username: CString::new(username.as_bytes())
                 .unwrap_or_else(|_| CString::new("Player").unwrap()),
-            variables: HashMap::new(),
+            variables,
             variables_updated: false,
             inputs: [0; MAX_PLAYERS],
             frame: FrameBuffer::default(),
@@ -680,6 +692,8 @@ pub struct LibretroCore {
     fn_serialize_size: FnRetroSerializeSize,
     fn_serialize: FnRetroSerialize,
     fn_unserialize: FnRetroUnserialize,
+    fn_get_memory_data: Option<FnRetroGetMemoryData>,
+    fn_get_memory_size: Option<FnRetroGetMemorySize>,
     fn_cheat_reset: Option<FnRetroCheatReset>,
     fn_cheat_set: Option<FnRetroCheatSet>,
     fn_unload_game: FnRetroUnloadGame,
@@ -770,6 +784,16 @@ impl LibretroCore {
 
         let fn_set_controller_port_device = unsafe {
             lib.get::<FnRetroSetControllerPortDevice>(b"retro_set_controller_port_device\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let fn_get_memory_data = unsafe {
+            lib.get::<FnRetroGetMemoryData>(b"retro_get_memory_data\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let fn_get_memory_size = unsafe {
+            lib.get::<FnRetroGetMemorySize>(b"retro_get_memory_size\0")
                 .ok()
                 .map(|s| *s)
         };
@@ -897,10 +921,16 @@ impl LibretroCore {
             ));
         }
 
-        // Configure Joypad on all 4 controller ports
+        // Configure Joypad on controller ports (PS1 without multitap uses ports 0..2)
         if let Some(set_dev) = fn_set_controller_port_device {
+            let ps1_two_port = matches!(core_id, "pcsx_rearmed" | "mednafen_psx");
             for port in 0..MAX_PLAYERS as c_uint {
-                unsafe { set_dev(port, RETRO_DEVICE_JOYPAD) };
+                let dev = if ps1_two_port && port >= 2 {
+                    RETRO_DEVICE_NONE
+                } else {
+                    RETRO_DEVICE_JOYPAD
+                };
+                unsafe { set_dev(port, dev) };
             }
         }
 
@@ -940,6 +970,8 @@ impl LibretroCore {
             fn_serialize_size,
             fn_serialize,
             fn_unserialize,
+            fn_get_memory_data,
+            fn_get_memory_size,
             fn_cheat_reset,
             fn_cheat_set,
             fn_unload_game,
@@ -1064,6 +1096,23 @@ impl LibretroCore {
     pub fn state_crc32(&self) -> Option<u32> {
         let buf = self.serialize_state().ok()?;
         Some(crc32fast::hash(&buf))
+    }
+
+    /// Computes a deterministic CRC32 of main System RAM when exposed by the core
+    /// (e.g. PS1 2MB RAM), avoiding false desyncs from non-deterministic savestate
+    /// header/SPU padding bytes after unserialize().
+    pub fn system_ram_crc32(&self) -> Option<u32> {
+        let (get_data, get_size) = (self.fn_get_memory_data?, self.fn_get_memory_size?);
+        let size = unsafe { get_size(RETRO_MEMORY_SYSTEM_RAM) };
+        if size < 64 * 1024 {
+            return None;
+        }
+        let ptr = unsafe { get_data(RETRO_MEMORY_SYSTEM_RAM) } as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, size) };
+        Some(crc32fast::hash(slice))
     }
 
     pub fn apply_cheats(&mut self, active_codes: &[(usize, bool, String)]) {

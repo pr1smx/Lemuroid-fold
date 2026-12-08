@@ -270,6 +270,7 @@ impl Engine {
             self.config.room_name = room_name.clone();
             match rom_sync::collect_required_files(&rom_path, &core_id, &eff_paths) {
                 Ok((primary_rel, hosted_files)) => {
+                    let eff_delay = if matches!(core_id.as_str(), "pcsx_rearmed" | "mednafen_psx") { 2 } else { 1 };
                     let params = HostStartParams {
                         room_name: room_name.clone(),
                         host_name: self.config.nickname.clone(),
@@ -280,7 +281,7 @@ impl Engine {
                         game_title: title.clone(),
                         primary_rom_rel_path: primary_rel,
                         max_players,
-                        input_delay: 1,
+                        input_delay: eff_delay,
                         max_rollback: 12,
                         hosted_files,
                         shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
@@ -298,7 +299,7 @@ impl Engine {
                             }];
                             SessionMode::Host {
                                 handle,
-                                rollback: RollbackEngine::new(true, 1, 12, Some(0)),
+                                rollback: RollbackEngine::new(true, eff_delay, 12, Some(0)),
                                 players,
                                 room_name,
                             }
