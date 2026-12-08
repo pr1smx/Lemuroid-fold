@@ -98,6 +98,12 @@ try {
     foreach ($so in $CoreSos) {
         Add-Entry $Zip $so.FullName "lib/arm64-v8a/$($so.Name)" ([System.IO.Compression.CompressionLevel]::Optimal)
     }
+
+    $PpssppAssetsZip = "$Root\runtime\ppsspp_assets.zip"
+    if (Test-Path $PpssppAssetsZip) {
+        Write-Host "  Bundling PPSSPP system assets (assets/ppsspp_assets.zip)..." -ForegroundColor Gray
+        Add-Entry $Zip $PpssppAssetsZip "assets/ppsspp_assets.zip" ([System.IO.Compression.CompressionLevel]::NoCompression)
+    }
 } finally {
     $Zip.Dispose()
 }

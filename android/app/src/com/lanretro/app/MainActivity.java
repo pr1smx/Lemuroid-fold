@@ -52,6 +52,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 public class MainActivity extends Activity implements GameView.HostCallback {
 
@@ -155,6 +157,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         File baseExt = getExternalFilesDir(null);
         if (baseExt == null) baseExt = getFilesDir();
         runtimeDir = new File(baseExt, "runtime");
+        ensurePpssppAssetsExtracted();
         String nativeLibDir = getApplicationInfo().nativeLibraryDir;
         String defaultNick = Build.MODEL != null && !Build.MODEL.trim().isEmpty()
                 ? Build.MODEL.trim()
@@ -293,6 +296,39 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                     ? ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                     : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         }
+    }
+
+    private void ensurePpssppAssetsExtracted() {
+        File marker = new File(runtimeDir, "system/PPSSPP/flash0/font/ltn0.pgf");
+        if (marker.exists() && marker.length() > 1000) return;
+        new Thread(() -> {
+            File sysDir = new File(runtimeDir, "system");
+            if (!sysDir.exists()) sysDir.mkdirs();
+            try (InputStream is = getAssets().open("ppsspp_assets.zip");
+                 ZipInputStream zis = new ZipInputStream(is)) {
+                byte[] buf = new byte[65536];
+                ZipEntry entry;
+                while ((entry = zis.getNextEntry()) != null) {
+                    String name = entry.getName().replace('\\', '/');
+                    if (name.contains("..")) continue;
+                    File out = new File(sysDir, name);
+                    if (entry.isDirectory()) {
+                        out.mkdirs();
+                    } else {
+                        File parent = out.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(out)) {
+                            int n;
+                            while ((n = zis.read(buf)) > 0) {
+                                fos.write(buf, 0, n);
+                            }
+                        }
+                    }
+                    zis.closeEntry();
+                }
+            } catch (Throwable ignored) {
+            }
+        }, "LanRetro-PPSSPP-Assets").start();
     }
 
     @Override

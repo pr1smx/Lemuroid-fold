@@ -139,6 +139,7 @@ impl HostState {
             ("pcsx_rearmed_gpu_thread_rendering", "disabled"),
             ("pcsx_rearmed_frameskip_type", "disabled"),
             ("pcsx_rearmed_multitap", "disabled"),
+            ("pcsx_rearmed_cd_readahead", "0"),
         ] {
             if let Ok(cv) = CString::new(v) {
                 variables.insert(k.to_string(), cv);
@@ -664,10 +665,36 @@ unsafe extern "C" fn input_state_cb(
         return 0;
     }
     let dev = device & RETRO_DEVICE_MASK;
+    let mask = host.inputs[port_idx];
+    if dev == RETRO_DEVICE_ANALOG {
+        if _index == RETRO_DEVICE_INDEX_ANALOG_LEFT {
+            return match id {
+                RETRO_DEVICE_ID_ANALOG_X => {
+                    let l = (mask & (1u16 << RETRO_DEVICE_ID_JOYPAD_LEFT)) != 0;
+                    let r = (mask & (1u16 << RETRO_DEVICE_ID_JOYPAD_RIGHT)) != 0;
+                    match (l, r) {
+                        (true, false) => -32767,
+                        (false, true) => 32767,
+                        _ => 0,
+                    }
+                }
+                RETRO_DEVICE_ID_ANALOG_Y => {
+                    let u = (mask & (1u16 << RETRO_DEVICE_ID_JOYPAD_UP)) != 0;
+                    let d = (mask & (1u16 << RETRO_DEVICE_ID_JOYPAD_DOWN)) != 0;
+                    match (u, d) {
+                        (true, false) => -32767,
+                        (false, true) => 32767,
+                        _ => 0,
+                    }
+                }
+                _ => 0,
+            };
+        }
+        return 0;
+    }
     if dev != RETRO_DEVICE_JOYPAD {
         return 0;
     }
-    let mask = host.inputs[port_idx];
     if id == RETRO_DEVICE_ID_JOYPAD_MASK {
         return mask as i16;
     }

@@ -207,6 +207,15 @@ pub const BUILTIN_CORES: &[CoreDescriptor] = &[
         max_players: 2,
         notes: "NDS 软渲染核心",
     },
+    CoreDescriptor {
+        id: "ppsspp",
+        display_name: "PPSSPP (PSP 掌机 · 3D硬件加速)",
+        category: CoreCategory::Handheld,
+        rom_subdir: "psp",
+        extensions: &["iso", "cso", "pbp", "elf"],
+        max_players: 1,
+        notes: "GTA/战神/山脊赛车/拳皇合集等 PSP 3D 游戏",
+    },
 ];
 
 pub fn core_library_ext() -> &'static str {
@@ -484,6 +493,8 @@ pub fn friendly_subdir_label(subdir: &str) -> String {
         "gb" | "gbc" => "🎮 GB/GBC (gb)".into(),
         "pce" | "pcengine" => "🎮 PCE (pce)".into(),
         "psx" | "ps1" => "💿 PS1 (psx)".into(),
+        "psp" => "🎮 PSP (psp)".into(),
+        _ if lower.contains("psp") => format!("🎮 PSP ({})", subdir),
         _ if lower.contains("psx") || lower.contains("ps1") || lower.contains("playstation") => {
             format!("💿 PS1 ({})", subdir)
         }
@@ -500,6 +511,9 @@ pub fn friendly_subdir_label(subdir: &str) -> String {
 fn preferred_cores_from_folder(subdir: &str) -> Option<&'static [&'static str]> {
     if subdir.is_empty() {
         return None;
+    }
+    if subdir.contains("psp") {
+        return Some(&["ppsspp"]);
     }
     if subdir.contains("psx") || subdir.contains("ps1") || subdir.contains("playstation") {
         return Some(&["pcsx_rearmed", "mednafen_psx"]);
@@ -588,6 +602,7 @@ pub fn recommend_core_for_path(path: &Path, roms_root: &Path, installed: &[Insta
         "32x" => &["picodrive"],
         "pce" => &["mednafen_pce_fast"],
         "nds" => &["melonds"],
+        "cso" => &["ppsspp"],
         "ngp" | "ngc" => &["mednafen_ngp"],
         "ws" | "wsc" => &["mednafen_wswan"],
         "a26" => &["stella"],
@@ -634,8 +649,8 @@ pub fn scan_roms(
 ) -> Vec<DiscoveredGame> {
     let valid_exts: &[&str] = &[
         "zip", "7z", "nes", "fds", "unf", "sfc", "smc", "gba", "gb", "gbc", "md", "gen", "smd",
-        "bin", "32x", "sms", "gg", "pce", "chd", "pbp", "cue", "iso", "img", "m3u", "nds", "ngp", "ngc",
-        "ws", "wsc", "a26",
+        "bin", "32x", "sms", "gg", "pce", "chd", "pbp", "cue", "iso", "cso", "img", "m3u", "nds",
+        "ngp", "ngc", "ws", "wsc", "a26",
     ];
     let mut games = Vec::new();
     if !roms_root.exists() {

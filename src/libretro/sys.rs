@@ -95,6 +95,20 @@ pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: c_uint = 67;
 pub const RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL: c_uint = 68;
 pub const RETRO_ENVIRONMENT_SET_MESSAGE_EXT: c_uint = 60;
 
+// HW render context types & sentinel
+pub const RETRO_HW_CONTEXT_NONE: c_uint = 0;
+pub const RETRO_HW_CONTEXT_OPENGL: c_uint = 1;
+pub const RETRO_HW_CONTEXT_OPENGLES2: c_uint = 2;
+pub const RETRO_HW_CONTEXT_OPENGL_CORE: c_uint = 3;
+pub const RETRO_HW_CONTEXT_OPENGLES3: c_uint = 4;
+pub const RETRO_HW_CONTEXT_OPENGLES_VERSION: c_uint = 5;
+pub const RETRO_HW_FRAME_BUFFER_VALID: *const c_void = (-1isize) as *const c_void;
+
+// Analog stick indices & axis IDs
+pub const RETRO_DEVICE_INDEX_ANALOG_LEFT: c_uint = 0;
+pub const RETRO_DEVICE_ID_ANALOG_X: c_uint = 0;
+pub const RETRO_DEVICE_ID_ANALOG_Y: c_uint = 1;
+
 // Log levels
 pub const RETRO_LOG_DEBUG: c_int = 0;
 pub const RETRO_LOG_INFO: c_int = 1;
@@ -199,6 +213,42 @@ pub struct retro_message {
 #[derive(Debug, Clone, Copy)]
 pub struct retro_log_callback {
     pub log: Option<unsafe extern "C" fn(level: c_int, fmt: *const c_char, ...)>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct retro_hw_render_callback {
+    pub context_type: c_uint,
+    pub context_reset: Option<unsafe extern "C" fn()>,
+    pub get_current_framebuffer: Option<unsafe extern "C" fn() -> usize>,
+    pub get_proc_address: Option<unsafe extern "C" fn(sym: *const c_char) -> *mut c_void>,
+    pub depth: bool,
+    pub stencil: bool,
+    pub bottom_left_origin: bool,
+    pub version_major: c_uint,
+    pub version_minor: c_uint,
+    pub cache_context: bool,
+    pub context_destroy: Option<unsafe extern "C" fn()>,
+    pub debug_context: bool,
+}
+
+impl Default for retro_hw_render_callback {
+    fn default() -> Self {
+        Self {
+            context_type: RETRO_HW_CONTEXT_NONE,
+            context_reset: None,
+            get_current_framebuffer: None,
+            get_proc_address: None,
+            depth: false,
+            stencil: false,
+            bottom_left_origin: false,
+            version_major: 0,
+            version_minor: 0,
+            cache_context: false,
+            context_destroy: None,
+            debug_context: false,
+        }
+    }
 }
 
 #[repr(C)]
