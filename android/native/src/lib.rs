@@ -205,8 +205,30 @@ impl Engine {
         }
     }
 
+    fn resolve_ps1_core_and_warn(&mut self, requested_core_id: String) -> Option<String> {
+        if !matches!(requested_core_id.as_str(), "pcsx_rearmed" | "mednafen_psx") {
+            return Some(requested_core_id);
+        }
+        if catalog::has_ps1_bios(&self.paths.system) {
+            return Some(requested_core_id);
+        }
+        if requested_core_id == "mednafen_psx" {
+            if catalog::core_library_path(&self.paths.cores, "pcsx_rearmed").exists() {
+                self.toast("⚠ 未检测到 PS1 BIOS (scph5501.bin)，Beetle PSX 无法启动，已自动改用 PCSX ReARMed 内置 HLE 启动");
+                return Some("pcsx_rearmed".to_string());
+            }
+            self.toast("⚠ Beetle PSX 缺少 PS1 BIOS！请在「⚙ 设置 → 导入 BIOS」导入 scph5501.bin");
+            return None;
+        }
+        self.toast("ℹ 未检测到 PS1 BIOS，正用内置 HLE 启动（读盘约 5~15 秒请稍候；在设置导入 scph5501.bin 兼容更佳）");
+        Some(requested_core_id)
+    }
+
     fn start_local_game(&mut self, rom_path: PathBuf, core_id: String, host_lan: bool, room_name_override: Option<String>) {
         self.leave_current_game("切换游戏");
+        let Some(core_id) = self.resolve_ps1_core_and_warn(core_id) else {
+            return;
+        };
         let core_path = catalog::core_library_path(&self.paths.cores, &core_id);
         let title = self.resolve_title(&rom_path);
         let max_players = self.core_max_players(&core_id);
@@ -227,6 +249,12 @@ impl Engine {
                 return;
             }
         };
+        if let Some(msg) = core.take_core_message() {
+            let lower = msg.to_lowercase();
+            if !lower.contains("no playstation bios") {
+                self.toast(format!("核心提示: {}", msg));
+            }
+        }
         *audio_lock().lock().unwrap() = Some(ring);
 
         let mut cheats = CheatManager::default();
@@ -775,6 +803,7 @@ impl Engine {
             local_ips: Vec<String>,
             roms_dir: String,
             custom_rom_dir: String,
+            ps1_bios_present: bool,
             rooms: Vec<RoomDto>,
             games: Vec<GameDto>,
             cores: Vec<CoreDto>,
@@ -864,6 +893,7 @@ impl Engine {
             local_ips: self.local_ips.clone(),
             roms_dir: self.active_roms_dir().to_string_lossy().to_string(),
             custom_rom_dir: self.config.custom_rom_dir.clone().unwrap_or_default(),
+            ps1_bios_present: catalog::has_ps1_bios(&self.paths.system),
             rooms,
             games,
             cores,

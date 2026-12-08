@@ -1,5 +1,6 @@
 use crate::config::GameNameDisplayMode;
 use crate::libretro::names::NameResolver;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -320,10 +321,112 @@ const KNOWN_BIOS_NAMES: &[&str] = &[
     "scph5501",
     "scph5500",
     "scph5502",
+    "scph7001",
+    "scph7502",
+    "psxonpsp660",
+    "ps1_rom",
+    "openbios",
 ];
 
 pub fn is_bios_filename(stem_lower: &str) -> bool {
     KNOWN_BIOS_NAMES.contains(&stem_lower)
+        || (stem_lower.starts_with("scph") && stem_lower.len() >= 8)
+}
+
+/// Checks whether a PlayStation 1 BIOS image is present in `system_dir`.
+pub fn has_ps1_bios(system_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(system_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_lowercase();
+        let is_ps1_bios = (lower.starts_with("scph") && lower.ends_with(".bin"))
+            || matches!(
+                lower.as_str(),
+                "psxonpsp660.bin" | "ps1_rom.bin" | "openbios.bin" | "bios_psx.bin"
+            );
+        if is_ps1_bios {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses all `.cue` files under `roms_root` and returns the set of track files referenced
+/// by `FILE "..."` directives so multi-track / differently-named `.bin` tracks are hidden
+/// from the game list (only the `.cue` entry is shown).
+fn collect_cue_referenced_tracks(roms_root: &Path) -> HashSet<PathBuf> {
+    let mut referenced = HashSet::new();
+    for entry in WalkDir::new(roms_root)
+        .max_depth(6)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let is_cue = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cue"));
+        if !is_cue {
+            continue;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Ok(raw_bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&raw_bytes);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("FILE ") {
+                continue;
+            }
+            let filename = if let Some(start) = trimmed.find('"') {
+                trimmed[start + 1..].split('"').next().unwrap_or("")
+            } else {
+                trimmed.split_whitespace().nth(1).unwrap_or("")
+            };
+            let filename = filename.trim();
+            if filename.is_empty() {
+                continue;
+            }
+            let track_path = parent.join(filename);
+            if track_path.is_file() {
+                referenced.insert(track_path.clone());
+                if let Ok(canon) = std::fs::canonicalize(&track_path) {
+                    referenced.insert(canon);
+                }
+            } else if let Ok(dir_entries) = std::fs::read_dir(parent) {
+                // Case-insensitive match fallback for Linux/Android filesystems
+                for de in dir_entries.flatten() {
+                    if de
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+                    {
+                        let p = de.path();
+                        referenced.insert(p.clone());
+                        if let Ok(canon) = std::fs::canonicalize(&p) {
+                            referenced.insert(canon);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    referenced
 }
 
 #[derive(Debug, Clone)]
@@ -370,7 +473,8 @@ impl DiscoveredGame {
 }
 
 pub fn friendly_subdir_label(subdir: &str) -> String {
-    match subdir.to_lowercase().as_str() {
+    let lower = subdir.to_lowercase();
+    match lower.as_str() {
         "arcade" | "fbneo" | "fba" => "🕹 街机 (arcade)".into(),
         "mame" => "🕹 MAME街机 (mame)".into(),
         "nes" | "fc" | "famicom" => "🎮 FC红白机 (nes)".into(),
@@ -380,8 +484,79 @@ pub fn friendly_subdir_label(subdir: &str) -> String {
         "gb" | "gbc" => "🎮 GB/GBC (gb)".into(),
         "pce" | "pcengine" => "🎮 PCE (pce)".into(),
         "psx" | "ps1" => "💿 PS1 (psx)".into(),
-        other => format!("📁 {}", other),
+        _ if lower.contains("psx") || lower.contains("ps1") || lower.contains("playstation") => {
+            format!("💿 PS1 ({})", subdir)
+        }
+        _ if lower.contains("snes") || lower.contains("sfc") => format!("🎮 SFC ({})", subdir),
+        _ if lower.contains("gba") => format!("🎮 GBA ({})", subdir),
+        _ if lower.contains("nds") => format!("🎮 NDS ({})", subdir),
+        _ if lower.contains("arcade") || lower.contains("fbneo") || lower.contains("街机") => {
+            format!("🕹 街机 ({})", subdir)
+        }
+        _ => format!("📁 {}", subdir),
     }
+}
+
+fn preferred_cores_from_folder(subdir: &str) -> Option<&'static [&'static str]> {
+    if subdir.is_empty() {
+        return None;
+    }
+    if subdir.contains("psx") || subdir.contains("ps1") || subdir.contains("playstation") {
+        return Some(&["pcsx_rearmed", "mednafen_psx"]);
+    }
+    if subdir.contains("mame") {
+        return Some(&["mame2003_plus", "fbneo", "mame2010", "mame"]);
+    }
+    if subdir.contains("arcade")
+        || subdir.contains("fbneo")
+        || subdir.contains("fba")
+        || subdir.contains("neogeo")
+        || subdir.contains("cps")
+        || subdir.contains("街机")
+    {
+        return Some(&["fbneo", "mame2003_plus", "fbalpha2012", "mame2010", "mame"]);
+    }
+    // Check SNES/SFC before NES/FC because "snes" contains "nes" and "sfc" contains "fc"
+    if subdir.contains("snes") || subdir.contains("sfc") || subdir.contains("超任") {
+        return Some(&["snes9x"]);
+    }
+    if subdir == "nes"
+        || subdir == "fc"
+        || subdir.contains("famicom")
+        || subdir.starts_with("nes_")
+        || subdir.ends_with("_nes")
+        || subdir.starts_with("fc_")
+        || subdir.ends_with("_fc")
+        || subdir.contains("红白机")
+    {
+        return Some(&["fceumm", "nestopia"]);
+    }
+    if subdir.contains("gba") {
+        return Some(&["mgba"]);
+    }
+    if subdir.contains("gbc")
+        || subdir == "gb"
+        || subdir.starts_with("gb_")
+        || subdir.ends_with("_gb")
+    {
+        return Some(&["gambatte", "mgba"]);
+    }
+    if subdir.contains("nds") {
+        return Some(&["melonds"]);
+    }
+    if subdir == "md"
+        || subdir.starts_with("md_")
+        || subdir.ends_with("_md")
+        || subdir.contains("genesis")
+        || subdir.contains("megadrive")
+        || subdir.contains("世嘉")
+    {
+        return Some(&["genesis_plus_gx", "picodrive"]);
+    }
+    if subdir.contains("pce") || subdir.contains("pcengine") {
+        return Some(&["mednafen_pce_fast"]);
+    }
+    None
 }
 
 pub fn recommend_core_for_path(path: &Path, roms_root: &Path, installed: &[InstalledCore]) -> String {
@@ -401,33 +576,44 @@ pub fn recommend_core_for_path(path: &Path, roms_root: &Path, installed: &[Insta
 
     let is_installed = |id: &str| installed.iter().any(|c| c.id == id);
 
-    // 1. Subdir hint + extension match
-    let preferred: &[&str] = match (subdir.as_str(), ext.as_str()) {
-        ("arcade" | "fba" | "fbneo" | "neogeo" | "cps", _) => {
-            &["fbneo", "mame2003_plus", "fbalpha2012", "mame2010", "mame"]
+    // 1. Unambiguous console/handheld extensions take precedence if present,
+    //    otherwise folder name hint (including fuzzy names like "PS1_psx", "FC_nes"),
+    //    then general extension fallback (with large >16MB .bin treated as PS1 disc).
+    let preferred: &[&str] = match ext.as_str() {
+        "nes" | "fds" | "unf" | "unif" => &["fceumm", "nestopia"],
+        "sfc" | "smc" | "fig" | "swc" => &["snes9x"],
+        "gba" => &["mgba"],
+        "gb" | "gbc" => &["gambatte", "mgba"],
+        "md" | "gen" | "smd" | "sms" | "gg" => &["genesis_plus_gx", "picodrive"],
+        "32x" => &["picodrive"],
+        "pce" => &["mednafen_pce_fast"],
+        "nds" => &["melonds"],
+        "ngp" | "ngc" => &["mednafen_ngp"],
+        "ws" | "wsc" => &["mednafen_wswan"],
+        "a26" => &["stella"],
+        _ => {
+            if let Some(folder_pref) = preferred_cores_from_folder(&subdir) {
+                folder_pref
+            } else {
+                match ext.as_str() {
+                    "chd" | "pbp" | "cue" | "iso" | "img" | "m3u" => {
+                        &["pcsx_rearmed", "mednafen_psx", "genesis_plus_gx"]
+                    }
+                    "bin" => {
+                        let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                        if size_bytes > 16 * 1024 * 1024 {
+                            &["pcsx_rearmed", "mednafen_psx", "genesis_plus_gx"]
+                        } else {
+                            &["genesis_plus_gx", "picodrive", "pcsx_rearmed"]
+                        }
+                    }
+                    "zip" | "7z" => {
+                        &["fbneo", "mame2003_plus", "fbalpha2012", "mame2010", "mame"]
+                    }
+                    _ => &["fbneo", "fceumm", "snes9x", "mgba"],
+                }
+            }
         }
-        ("mame", _) => &["mame2003_plus", "fbneo", "mame2010", "mame"],
-        ("nes" | "fc" | "famicom", _) => &["fceumm", "nestopia"],
-        ("snes" | "sfc", _) => &["snes9x"],
-        ("gba", _) => &["mgba"],
-        ("gb" | "gbc", _) => &["gambatte", "mgba"],
-        ("md" | "genesis" | "megadrive", _) => &["genesis_plus_gx", "picodrive"],
-        ("pce" | "pcengine", _) => &["mednafen_pce_fast"],
-        ("psx" | "ps1", _) => &["pcsx_rearmed", "mednafen_psx"],
-        (_, "nes" | "fds" | "unf" | "unif") => &["fceumm", "nestopia"],
-        (_, "sfc" | "smc" | "fig" | "swc") => &["snes9x"],
-        (_, "gba") => &["mgba"],
-        (_, "gb" | "gbc") => &["gambatte", "mgba"],
-        (_, "md" | "gen" | "smd" | "sms" | "gg") => &["genesis_plus_gx", "picodrive"],
-        (_, "32x") => &["picodrive"],
-        (_, "pce") => &["mednafen_pce_fast"],
-        (_, "chd" | "pbp" | "cue" | "iso" | "img" | "m3u") => &["pcsx_rearmed", "mednafen_psx", "genesis_plus_gx"],
-        (_, "nds") => &["melonds"],
-        (_, "ngp" | "ngc") => &["mednafen_ngp"],
-        (_, "ws" | "wsc") => &["mednafen_wswan"],
-        (_, "a26") => &["stella"],
-        (_, "zip" | "7z") => &["fbneo", "mame2003_plus", "fbalpha2012", "mame2010", "mame"],
-        _ => &["fbneo", "fceumm", "snes9x", "mgba"],
     };
 
     for id in preferred {
@@ -448,7 +634,7 @@ pub fn scan_roms(
 ) -> Vec<DiscoveredGame> {
     let valid_exts: &[&str] = &[
         "zip", "7z", "nes", "fds", "unf", "sfc", "smc", "gba", "gb", "gbc", "md", "gen", "smd",
-        "bin", "32x", "sms", "gg", "pce", "chd", "pbp", "cue", "iso", "m3u", "nds", "ngp", "ngc",
+        "bin", "32x", "sms", "gg", "pce", "chd", "pbp", "cue", "iso", "img", "m3u", "nds", "ngp", "ngc",
         "ws", "wsc", "a26",
     ];
     let mut games = Vec::new();
@@ -457,6 +643,7 @@ pub fn scan_roms(
     }
 
     let resolver = NameResolver::build(roms_root, system_dir);
+    let cue_tracks = collect_cue_referenced_tracks(roms_root);
 
     for entry in WalkDir::new(roms_root)
         .max_depth(6)
@@ -474,15 +661,22 @@ pub fn scan_roms(
         if !valid_exts.contains(&ext.as_str()) {
             continue;
         }
-        // Skip raw CD track .bin when a sibling .cue exists
-        if ext == "bin" && path.with_extension("cue").exists() {
-            continue;
+        // Skip raw CD track files (.bin/.iso/.img) referenced by any .cue sheet
+        if matches!(ext.as_str(), "bin" | "iso" | "img") {
+            if path.with_extension("cue").exists()
+                || cue_tracks.contains(path)
+                || std::fs::canonicalize(path)
+                    .map(|c| cue_tracks.contains(&c))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
         }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown");
-        if (ext == "zip" || ext == "7z") && is_bios_filename(&stem.to_lowercase()) {
+        if matches!(ext.as_str(), "zip" | "7z" | "bin") && is_bios_filename(&stem.to_lowercase()) {
             continue;
         }
 
@@ -527,4 +721,87 @@ pub fn scan_roms(
             .then_with(|| a.title.cmp(&b.title))
     });
     games
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_cores() -> Vec<InstalledCore> {
+        BUILTIN_CORES
+            .iter()
+            .map(|d| InstalledCore {
+                id: d.id.to_string(),
+                display_name: d.display_name.to_string(),
+                category: d.category,
+                path: PathBuf::from(format!("{}_libretro.dll", d.id)),
+                max_players: d.max_players,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hides_mismatched_and_multitrack_cue_bins_and_detects_ps1_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "lanretro_catalog_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let ps1_dir = base.join("roms").join("PS1_psx");
+        let sys_dir = base.join("system");
+        std::fs::create_dir_all(&ps1_dir).unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+
+        // Non-matching cue -> bin (e.g. Chinese cue pointing to English bin)
+        std::fs::write(
+            ps1_dir.join("生化危机2 震动版 Disc A.cue"),
+            "FILE \"Biohazard_2_Disc_A.bin\" BINARY\n  TRACK 01 MODE2/2352\n",
+        )
+        .unwrap();
+        std::fs::write(ps1_dir.join("Biohazard_2_Disc_A.bin"), b"dummy").unwrap();
+
+        // Multi-track cue -> Track 1/2/3.bin
+        std::fs::write(
+            ps1_dir.join("Tekken 3 (USA).cue"),
+            "FILE \"Tekken 3 (USA) (Track 1).bin\" BINARY\nFILE \"Tekken 3 (USA) (Track 2).bin\" BINARY\n",
+        )
+        .unwrap();
+        std::fs::write(ps1_dir.join("Tekken 3 (USA) (Track 1).bin"), b"t1").unwrap();
+        std::fs::write(ps1_dir.join("Tekken 3 (USA) (Track 2).bin"), b"t2").unwrap();
+
+        // Standalone .bin in PS1_psx + accidental BIOS bin
+        std::fs::write(ps1_dir.join("StandalonePS1.bin"), b"bin").unwrap();
+        std::fs::write(ps1_dir.join("scph5501.bin"), b"bios").unwrap();
+
+        let installed = mock_cores();
+        let games = scan_roms(&base.join("roms"), &sys_dir, &installed);
+        let titles: Vec<&str> = games.iter().map(|g| g.title.as_str()).collect();
+
+        assert_eq!(games.len(), 3, "Expected only 2 cues + 1 standalone bin, got: {:?}", titles);
+        assert!(titles.contains(&"Tekken 3 (USA)"));
+        assert!(titles.contains(&"生化危机2 震动版 Disc A"));
+        assert!(titles.contains(&"StandalonePS1"));
+        for g in &games {
+            assert_eq!(g.recommended_core, "pcsx_rearmed", "Game {} got wrong core", g.title);
+        }
+
+        // SNES_sfc must not match NES
+        let sfc_dir = base.join("roms").join("SFC_snes");
+        std::fs::create_dir_all(&sfc_dir).unwrap();
+        let sfc_zip = sfc_dir.join("mario.zip");
+        std::fs::write(&sfc_zip, b"zip").unwrap();
+        assert_eq!(
+            recommend_core_for_path(&sfc_zip, &base.join("roms"), &installed),
+            "snes9x"
+        );
+
+        // PS1 BIOS detection
+        assert!(!has_ps1_bios(&sys_dir));
+        std::fs::write(sys_dir.join("neogeo.zip"), b"neo").unwrap();
+        assert!(!has_ps1_bios(&sys_dir));
+        std::fs::write(sys_dir.join("SCPH5501.BIN"), b"ps1bios").unwrap();
+        assert!(has_ps1_bios(&sys_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

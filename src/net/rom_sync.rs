@@ -123,15 +123,17 @@ pub fn collect_required_files(
 
     // 2. Cue sheet / M3U companion disc tracks
     if ext == "cue" {
-        if let Ok(text) = std::fs::read_to_string(rom_path) {
+        if let Ok(raw_bytes) = std::fs::read(rom_path) {
+            let text = String::from_utf8_lossy(&raw_bytes);
             for line in text.lines() {
                 let trimmed = line.trim();
-                if trimmed.to_ascii_uppercase().starts_with("FILE ") {
+                if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("FILE ") {
                     let filename = if let Some(start) = trimmed.find('"') {
                         trimmed[start + 1..].split('"').next().unwrap_or("")
                     } else {
                         trimmed.split_whitespace().nth(1).unwrap_or("")
-                    };
+                    }
+                    .trim();
                     if !filename.is_empty() {
                         let track_path = parent_dir.join(filename);
                         if track_path.is_file() {
@@ -234,7 +236,12 @@ pub fn collect_required_files(
                 if p.is_file() {
                     if let Some(fname) = p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) {
                         let lower = fname.to_lowercase();
-                        if lower.starts_with("scph") && lower.ends_with(".bin") {
+                        let is_ps1_bios = (lower.starts_with("scph") && lower.ends_with(".bin"))
+                            || matches!(
+                                lower.as_str(),
+                                "psxonpsp660.bin" | "ps1_rom.bin" | "openbios.bin" | "bios_psx.bin"
+                            );
+                        if is_ps1_bios {
                             let _ = add_file(p, FileTargetDir::System, fname, false);
                         }
                     }

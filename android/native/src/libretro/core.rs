@@ -33,6 +33,7 @@ struct HostState {
     av_info_dirty: bool,
     audio_producer: Option<AudioProducer>,
     in_rollback: bool,
+    last_core_message: Option<String>,
 }
 
 impl HostState {
@@ -56,6 +57,7 @@ impl HostState {
             av_info_dirty: false,
             audio_producer: None,
             in_rollback: false,
+            last_core_message: None,
         }
     }
 }
@@ -94,8 +96,18 @@ unsafe extern "C" fn environment_cb(cmd: c_uint, data: *mut c_void) -> bool {
             }
             false
         }
-        RETRO_ENVIRONMENT_SET_MESSAGE
-        | RETRO_ENVIRONMENT_SHUTDOWN
+        RETRO_ENVIRONMENT_SET_MESSAGE => {
+            if !data.is_null() {
+                let msg = unsafe { &*(data as *const retro_message) };
+                if !msg.msg.is_null() {
+                    let text = unsafe { CStr::from_ptr(msg.msg) }.to_string_lossy().to_string();
+                    host.last_core_message = Some(text);
+                }
+                return true;
+            }
+            false
+        }
+        RETRO_ENVIRONMENT_SHUTDOWN
         | RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL
         | RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS
         | RETRO_ENVIRONMENT_SET_CONTROLLER_INFO
@@ -654,6 +666,10 @@ impl LibretroCore {
 
     pub fn frame_buffer(&self) -> Option<&FrameBuffer> {
         unsafe { if HOST_PTR.is_null() { None } else { Some(&(*HOST_PTR).frame) } }
+    }
+
+    pub fn take_core_message(&self) -> Option<String> {
+        unsafe { if HOST_PTR.is_null() { None } else { (*HOST_PTR).last_core_message.take() } }
     }
 
     pub fn serialize_size(&self) -> usize {

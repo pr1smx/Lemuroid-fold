@@ -302,9 +302,41 @@ impl LanRetroApp {
             .unwrap_or(4)
     }
 
+    fn resolve_ps1_core_and_warn(&mut self, requested_core_id: String) -> Option<String> {
+        if !matches!(requested_core_id.as_str(), "pcsx_rearmed" | "mednafen_psx") {
+            return Some(requested_core_id);
+        }
+        if catalog::has_ps1_bios(&self.paths.system) {
+            return Some(requested_core_id);
+        }
+        if requested_core_id == "mednafen_psx" {
+            if self.core_path("pcsx_rearmed").exists() {
+                self.push_toast(
+                    "未检测到 PS1 BIOS (scph5501.bin)，Beetle PSX 无法启动，已自动改用 PCSX ReARMed 内置 HLE 启动（放入 scph5500/5501/5502.bin 到 runtime/system/ 可获完美兼容）",
+                    true,
+                );
+                return Some("pcsx_rearmed".to_string());
+            }
+            self.push_toast(
+                "Beetle PSX 缺少 PS1 BIOS！请将 scph5500.bin / scph5501.bin / scph5502.bin 放入 runtime/system/ 目录",
+                true,
+            );
+            return None;
+        }
+        self.push_toast(
+            "未检测到 PS1 BIOS，正以内置 HLE 模式启动（PS1 读盘需 5~15 秒请稍候；将 scph5501.bin 放入 runtime/system/ 兼容性更佳）",
+            false,
+        );
+        Some(requested_core_id)
+    }
+
     fn launch_local_game(&mut self, rom_path: PathBuf, core_id: String, host_lan: bool) {
         // Ensure previous game is cleanly dropped before loading a new Libretro core
         self.leave_current_game("切换游戏");
+
+        let Some(core_id) = self.resolve_ps1_core_and_warn(core_id) else {
+            return;
+        };
 
         let core_path = self.core_path(&core_id);
         let title = self.resolve_title_for_rom(&rom_path);
@@ -333,6 +365,12 @@ impl LanRetroApp {
                 return;
             }
         };
+        if let Some(msg) = core.take_core_message() {
+            let lower = msg.to_lowercase();
+            if !lower.contains("no playstation bios") {
+                self.push_toast(format!("核心提示: {}", msg), lower.contains("missing") || lower.contains("error"));
+            }
+        }
 
         let mut cheats = CheatManager::default();
         if cheats.try_autoload_for_rom(&self.paths.cheats, &rom_path) {
@@ -452,6 +490,11 @@ impl LanRetroApp {
 
         let Some((handle, players, room_name)) = existing_host else {
             self.launch_local_game(new_rom_path, new_core_id, false);
+            return;
+        };
+
+        let Some(new_core_id) = self.resolve_ps1_core_and_warn(new_core_id) else {
+            handle.stop("缺少 PS1 BIOS");
             return;
         };
 

@@ -105,6 +105,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private String currentMode = "lobby";
     private String lastLobbySignature = "";
     private JSONObject lastStatus = new JSONObject();
+    private final java.util.HashMap<String, String> gameCoreOverrides = new java.util.HashMap<>();
 
     // Persisted Layout & Desktop-Parity Turbo preferences
     private int layoutMode = GameView.LAYOUT_AUTO;
@@ -1066,6 +1067,24 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         }
 
         boolean filterByFolder = !CAT_ALL.equals(selectedGameCategory);
+        boolean isPs1Folder = filterByFolder && (selectedGameCategory.toLowerCase(Locale.ROOT).contains("ps1")
+                || selectedGameCategory.toLowerCase(Locale.ROOT).contains("psx")
+                || selectedGameCategory.toLowerCase(Locale.ROOT).contains("playstation"));
+        boolean ps1BiosPresent = lastStatus.optBoolean("ps1_bios_present", false);
+        if (isPs1Folder && !ps1BiosPresent) {
+            LinearLayout tipCard = makeCard();
+            TextView tvTip = new TextView(this);
+            tvTip.setText("💡 未检测到 PS1 BIOS (scph5501.bin / scph5500.bin)：当前默认使用 PCSX ReARMed 内置 HLE 运行（首次读盘需等待 5~15 秒）。导入真实 BIOS 可解锁 Beetle PSX 与最佳游戏兼容性。");
+            tvTip.setTextColor(ACCENT_WARN);
+            tvTip.setTextSize(12.5f);
+            tvTip.setPadding(0, 0, 0, dp(8));
+            tipCard.addView(tvTip);
+            Button btnImpBios = makeBtn("🧩 导入 PS1 BIOS", 0xFF3A3558);
+            btnImpBios.setTextSize(12.5f);
+            btnImpBios.setOnClickListener(v -> showImportChoiceDialog(true));
+            tipCard.addView(btnImpBios);
+            container.addView(tipCard);
+        }
         int shown = 0;
         for (int i = 0; i < games.length(); i++) {
             JSONObject g = games.optJSONObject(i);
@@ -1075,7 +1094,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             String path = g.optString("path", "");
             String subdir = g.optString("subdir", "").trim();
             if (subdir.isEmpty()) subdir = "根目录";
-            String coreId = g.optString("core_id", "");
+            String recommendedCore = g.optString("core_id", "");
+            String coreId = gameCoreOverrides.containsKey(path) ? gameCoreOverrides.get(path) : recommendedCore;
             double sizeMb = g.optDouble("size_mb", 0.0);
             boolean fav = g.optBoolean("favorite", false);
 
@@ -1157,12 +1177,54 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         btnSolo.setTextSize(13f);
         btnSolo.setOnClickListener(v -> NativeBridge.nativeStartLocalGame(romPath, coreId, false, ""));
 
-        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, dp(38), 1f);
-        b1.rightMargin = dp(8);
+        Button btnCore = makeBtn("⚙ 核心", 0xFF252B42);
+        btnCore.setTextSize(12.5f);
+        btnCore.setPadding(dp(10), dp(6), dp(10), dp(6));
+        btnCore.setOnClickListener(v -> showCorePickerForGame(title, romPath, coreId));
+
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, dp(38), 1.15f);
+        b1.rightMargin = dp(6);
+        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, dp(38), 1.0f);
+        b2.rightMargin = dp(6);
         btns.addView(btnHost, b1);
-        btns.addView(btnSolo, new LinearLayout.LayoutParams(0, dp(38), 1f));
+        btns.addView(btnSolo, b2);
+        btns.addView(btnCore, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
         card.addView(btns);
         return card;
+    }
+
+    private void showCorePickerForGame(String title, String romPath, String currentCoreId) {
+        JSONArray cores = lastStatus.optJSONArray("cores");
+        if (cores == null || cores.length() == 0) {
+            Toast.makeText(this, "未检测到可用核心", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        java.util.List<String> ids = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        int checked = 0;
+        for (int i = 0; i < cores.length(); i++) {
+            JSONObject c = cores.optJSONObject(i);
+            if (c == null) continue;
+            String id = c.optString("id", "");
+            String name = c.optString("name", id);
+            if (id.isEmpty()) continue;
+            if (id.equals(currentCoreId)) checked = ids.size();
+            ids.add(id);
+            labels.add(name + "  [" + id + "]");
+        }
+        if (ids.isEmpty()) return;
+        CharSequence[] items = labels.toArray(new CharSequence[0]);
+        new AlertDialog.Builder(this)
+                .setTitle("选择运行核心: " + title)
+                .setSingleChoiceItems(items, checked, (d, which) -> {
+                    String chosen = ids.get(which);
+                    gameCoreOverrides.put(romPath, chosen);
+                    d.dismiss();
+                    renderGameListOnly();
+                    Toast.makeText(this, "已切换核心为: " + chosen, Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void showHostConfirmDialog(String title, String romPath, String coreId) {
@@ -1339,6 +1401,31 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         }
         dirCard.addView(bindRow);
         contentHost.addView(dirCard);
+
+        // 5b. BIOS management card (PS1 scph*.bin / Arcade neogeo.zip / pgm.zip)
+        LinearLayout biosCard = makeCard();
+        TextView tBios = new TextView(this);
+        tBios.setText("🧩 BIOS 固件管理 (PS1 / 街机)");
+        tBios.setTextColor(TEXT_MAIN);
+        tBios.setTextSize(15f);
+        tBios.setTypeface(Typeface.DEFAULT_BOLD);
+        biosCard.addView(tBios);
+
+        boolean hasPs1Bios = lastStatus.optBoolean("ps1_bios_present", false);
+        TextView tBiosSub = new TextView(this);
+        tBiosSub.setText((hasPs1Bios
+                ? "✅ 已检测到 PS1 BIOS（PCSX ReARMed 与 Beetle PSX 均可满血运行）"
+                : "⚠ 未检测到 PS1 BIOS（Beetle PSX 需要 scph5501.bin / scph5500.bin / scph5502.bin；PCSX ReARMed 将使用内置 HLE 兼容运行）")
+                + "\nBIOS 目录: " + runtimeDir.getAbsolutePath() + "/system");
+        tBiosSub.setTextColor(hasPs1Bios ? ACCENT_CYAN : ACCENT_WARN);
+        tBiosSub.setTextSize(12f);
+        tBiosSub.setPadding(0, dp(6), 0, dp(10));
+        biosCard.addView(tBiosSub);
+
+        Button btnImportBios = makeBtn("📥 导入 BIOS 文件 / 文件夹", ACCENT);
+        btnImportBios.setOnClickListener(v -> showImportChoiceDialog(true));
+        biosCard.addView(btnImportBios);
+        contentHost.addView(biosCard);
 
         // 6. Built-in cores list
         JSONArray cores = lastStatus.optJSONArray("cores");
