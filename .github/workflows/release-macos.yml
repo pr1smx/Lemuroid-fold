@@ -1,0 +1,43 @@
+name: Build & Upload macOS Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload LanRetro-macos-arm64.zip to (e.g. v0.2.0)'
+        required: true
+        default: 'v0.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --quiet
+
+      - name: Build & package LanRetro.app (arm64)
+        run: bash scripts/package_macos.sh
+
+      - name: Create macOS ZIP archive
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent dist/LanRetro.app dist/LanRetro-macos-arm64.zip
+          ls -lh dist/LanRetro-macos-arm64.zip
+
+      - name: Upload macOS asset to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/LanRetro-macos-arm64.zip --clobber
