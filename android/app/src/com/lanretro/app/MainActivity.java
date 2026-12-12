@@ -636,10 +636,13 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                     tvConnDetail.setText("正在握手与校验游戏文件...");
                 }
             } else if ("playing".equals(mode)) {
-                String hud = obj.optString("hud_text", "");
+                String hudShort = obj.optString("hud_short", "");
+                String hudDetail = obj.optString("hud_detail", obj.optString("hud_text", ""));
+                int pingMs = obj.optInt("ping_ms", 0);
+                boolean isClient = obj.optBoolean("is_client", false);
                 float ar = (float) obj.optDouble("aspect_ratio", 4.0 / 3.0);
                 boolean resyncing = obj.optBoolean("resyncing", false);
-                gameView.updateMetadata(hud, ar);
+                gameView.updateMetadata(hudShort, hudDetail, isClient, pingMs, ar);
                 gameView.setResyncing(resyncing);
                 String cid = obj.optString("core_id", "");
                 if (!cid.equals(lastPlayingCoreId)) {
@@ -677,6 +680,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         if ("playing".equals(mode)) {
             lobbyRoot.setVisibility(View.GONE);
             connectingRoot.setVisibility(View.GONE);
+            gameView.setHudExpanded(false);
             gameView.setVisibility(View.VISIBLE);
             applyPlayingOrientation();
             applyControlPrefsToView();

@@ -861,6 +861,8 @@ impl Engine {
             frame_width: usize,
             frame_height: usize,
             hud_text: String,
+            hud_short: String,
+            hud_detail: String,
             resyncing: bool,
             players: Vec<PlayerInfo>,
             cheats: Vec<CheatEntry>,
@@ -964,6 +966,8 @@ impl Engine {
             frame_width: 0,
             frame_height: 0,
             hud_text: String::new(),
+            hud_short: String::new(),
+            hud_detail: String::new(),
             resyncing: false,
             players: Vec::new(),
             cheats: Vec::new(),
@@ -999,14 +1003,42 @@ impl Engine {
                 match &g.mode {
                     SessionMode::Solo => {
                         dto.assigned_seat = 0;
+                        dto.hud_short = "1P".into();
                         dto.hud_text = format!("单人 | {} | {:.0} FPS", g.title, g.measured_fps);
+                        dto.hud_detail = format!(
+                            "单人模式 · 1P\n游戏: {}\n帧率: {:.0} FPS   核心: {}",
+                            g.title, g.measured_fps, g.core_id
+                        );
                     }
                     SessionMode::Host { rollback, players, .. } => {
                         dto.is_host = true;
                         dto.assigned_seat = rollback.local_seat.map(|s| s as i32).unwrap_or(-1);
                         dto.players = players.clone();
                         let s = rollback.local_seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观战".into());
+                        dto.hud_short = s.clone();
                         dto.hud_text = format!("主机 {} | {} ({}/{}人) | {:.0} FPS", s, g.title, players.len(), g.max_players, g.measured_fps);
+                        let p_list: Vec<String> = players
+                            .iter()
+                            .map(|p| {
+                                let ps = p.seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观".into());
+                                if p.is_host {
+                                    format!("{} {}", ps, p.nickname)
+                                } else {
+                                    format!("{} {}({}ms)", ps, p.nickname, p.ping_ms)
+                                }
+                            })
+                            .collect();
+                        dto.hud_detail = format!(
+                            "主机 {} · {}/{}人\n游戏: {}\n帧率: {:.0} FPS   核心: {}   回滚: {}\n玩家: {}",
+                            s,
+                            players.len(),
+                            g.max_players,
+                            g.title,
+                            g.measured_fps,
+                            g.core_id,
+                            rollback.rollback_count,
+                            p_list.join(" / ")
+                        );
                     }
                     SessionMode::Client { rollback, players, ping_ms, last_resync_visual, .. } => {
                         dto.is_client = true;
@@ -1015,7 +1047,26 @@ impl Engine {
                         dto.ping_ms = *ping_ms;
                         dto.resyncing = last_resync_visual.elapsed() < Duration::from_millis(1500);
                         let s = rollback.local_seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观战".into());
+                        dto.hud_short = format!("{} · {}ms", s, ping_ms);
                         dto.hud_text = format!("联机 {} | {} ({}人) | {:.0} FPS | {}ms", s, g.title, players.len(), g.measured_fps, ping_ms);
+                        let p_list: Vec<String> = players
+                            .iter()
+                            .map(|p| {
+                                let ps = p.seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观".into());
+                                format!("{} {}", ps, p.nickname)
+                            })
+                            .collect();
+                        dto.hud_detail = format!(
+                            "分机 {} · {}人 · 延迟 {}ms\n游戏: {}\n帧率: {:.0} FPS   核心: {}   回滚: {}\n玩家: {}",
+                            s,
+                            players.len(),
+                            ping_ms,
+                            g.title,
+                            g.measured_fps,
+                            g.core_id,
+                            rollback.rollback_count,
+                            p_list.join(" / ")
+                        );
                     }
                 }
             }

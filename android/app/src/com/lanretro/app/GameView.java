@@ -76,7 +76,12 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int frameH = 0;
     private long lastFrameSeq = -1;
     private volatile float aspectRatio = 4f / 3f;
-    private volatile String hudText = "";
+    private volatile String hudShortText = "";
+    private volatile String hudDetailText = "";
+    private volatile boolean hudIsClient = false;
+    private volatile int hudPingMs = 0;
+    private volatile boolean hudExpanded = false;
+    private final RectF hudHitRect = new RectF();
     private volatile boolean resyncing = false;
     private float resyncSpinDeg = 0f;
 
@@ -125,7 +130,11 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private final Paint badgeBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint badgeTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hudBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudCardBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudBorderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hudTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint hudSubTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint syncBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint syncArcPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF syncArcRect = new RectF();
@@ -173,9 +182,15 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         badgeTextPaint.setTextAlign(Paint.Align.CENTER);
         badgeTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
 
-        hudBgPaint.setColor(0xBB0C101C);
+        hudBgPaint.setColor(0xA80C101C);
+        hudCardBgPaint.setColor(0xCC0D1222);
+        hudBorderPaint.setStyle(Paint.Style.STROKE);
+        hudBorderPaint.setColor(0x996C5CE7);
+        hudBorderPaint.setStrokeWidth(2.5f);
+        hudDotPaint.setColor(0xFF2ED573);
         hudTextPaint.setColor(0xFFE9EEFF);
         hudTextPaint.setTypeface(Typeface.DEFAULT_BOLD);
+        hudSubTextPaint.setColor(0xFFB8C4E0);
 
         syncBgPaint.setColor(0xAA0C1222);
         syncArcPaint.setStyle(Paint.Style.STROKE);
@@ -356,11 +371,18 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         b.r = r;
     }
 
-    public void updateMetadata(String hud, float aspect) {
-        this.hudText = hud != null ? hud : "";
+    public void updateMetadata(String shortHud, String detailHud, boolean isClient, int pingMs, float aspect) {
+        this.hudShortText = shortHud != null ? shortHud : "";
+        this.hudDetailText = detailHud != null ? detailHud : "";
+        this.hudIsClient = isClient;
+        this.hudPingMs = pingMs;
         if (aspect > 0.3f && aspect < 4.0f) {
             this.aspectRatio = aspect;
         }
+    }
+
+    public void setHudExpanded(boolean expanded) {
+        this.hudExpanded = expanded;
     }
 
     public void setResyncing(boolean active) {
@@ -540,8 +562,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         // Compute display viewport (top half for foldable split-deck, full screen for slab/gamepad)
         float viewTop = 0f;
         float viewBottom = resolvedSplitDeck ? splitY : ch;
-        float hudReservedH = resolvedSplitDeck ? Math.max(ch * 0.028f, 34f) : 0f;
-        float videoTop = viewTop + hudReservedH;
+        float videoTop = viewTop;
         float videoH = Math.max(viewBottom - videoTop, 1f);
 
         if (frameBitmap != null && frameW > 0 && frameH > 0) {
@@ -576,49 +597,10 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             c.drawArc(syncArcRect, resyncSpinDeg, 230f, false, syncArcPaint);
         }
 
-        // Top HUD status pill (auto-clamped between left & right top buttons so it never overlaps controls)
-        String hud = hudText;
-        if (hud != null && !hud.isEmpty()) {
-            float baseSize = resolvedSplitDeck ? Math.max(ch * 0.017f, 22f) : Math.max(ch * 0.025f, 20f);
-            float padX = 18f;
-            float leftBound = 16f;
-            float rightBound = cw - 16f;
-            if (!resolvedSplitDeck && resolvedShowControls && buttons.size() >= 9) {
-                leftBound = buttons.get(7).rect.right + 16f;
-                rightBound = buttons.get(8).rect.left - 16f;
-            }
-            float availW = rightBound - leftBound;
-            if (availW > 80f) {
-                hudTextPaint.setTextSize(baseSize);
-                float maxTextW = Math.max(40f, availW - padX * 2f);
-                String drawHud = hud;
-                float tw = hudTextPaint.measureText(drawHud);
-                if (tw > maxTextW) {
-                    // Gently shrink font first before ellipsizing
-                    float minSize = Math.max(baseSize * 0.78f, 17f);
-                    float scaled = Math.max(minSize, baseSize * (maxTextW / tw));
-                    hudTextPaint.setTextSize(scaled);
-                    tw = hudTextPaint.measureText(drawHud);
-                    if (tw > maxTextW) {
-                        int fit = hudTextPaint.breakText(drawHud, true, Math.max(20f, maxTextW - hudTextPaint.measureText("…")), null);
-                        if (fit > 2 && fit < drawHud.length()) {
-                            drawHud = drawHud.substring(0, fit) + "…";
-                            tw = hudTextPaint.measureText(drawHud);
-                        }
-                    }
-                }
-                float centerX = (leftBound + rightBound) * 0.5f;
-                float topY = resolvedSplitDeck ? 4f : Math.max(ch * 0.028f, 14f);
-                float pillH = resolvedSplitDeck ? Math.max(hudReservedH - 6f, 28f) : Math.max(ch * 0.064f, 38f);
-                float left = centerX - tw * 0.5f - padX;
-                c.drawRoundRect(left, topY, left + tw + padX * 2f, topY + pillH, 16f, 16f, hudBgPaint);
-                Paint.FontMetrics fm = hudTextPaint.getFontMetrics();
-                float textY = topY + pillH * 0.5f - (fm.ascent + fm.descent) * 0.5f;
-                c.drawText(drawHud, centerX - tw * 0.5f, textY, hudTextPaint);
-            }
+        if (!resolvedShowControls) {
+            drawCornerHud(c, cw, ch);
+            return;
         }
-
-        if (!resolvedShowControls) return;
 
         // Foldable split-deck lower chassis + hinge divider bar
         if (resolvedSplitDeck) {
@@ -685,6 +667,139 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 }
             }
         }
+
+        // Draw compact corner status pill (or expanded translucent detail card) cleanly on top
+        drawCornerHud(c, cw, ch);
+    }
+
+    private void drawCornerHud(Canvas c, int cw, int ch) {
+        String shortLabel = hudShortText;
+        String detail = hudDetailText;
+        if ((shortLabel == null || shortLabel.isEmpty()) && (detail == null || detail.isEmpty())) {
+            hudHitRect.setEmpty();
+            return;
+        }
+        if (shortLabel == null || shortLabel.isEmpty()) shortLabel = "1P";
+
+        // Status indicator dot color: green (<30ms / host), amber (<80ms), rose (>=80ms)
+        int dotColor = 0xFF2ED573;
+        if (hudIsClient) {
+            if (hudPingMs >= 80) dotColor = 0xFFFF6B81;
+            else if (hudPingMs >= 30) dotColor = 0xFFFFC048;
+        }
+        hudDotPaint.setColor(dotColor);
+
+        // Anchor completely off the game video:
+        // - Slab landscape: tucked in left black margin right below E/L button
+        // - Foldable split / gamepad fullscreen: top-left corner of upper screen
+        float anchorX;
+        float anchorY;
+        if (!resolvedSplitDeck && resolvedShowControls && buttons.size() > 4 && buttons.get(4).rect.bottom > 10f) {
+            anchorX = buttons.get(4).rect.left;
+            anchorY = buttons.get(4).rect.bottom + Math.max(ch * 0.016f, 12f);
+        } else {
+            anchorX = Math.max(cw * 0.014f, 14f);
+            anchorY = Math.max(ch * 0.010f, 12f);
+        }
+
+        if (!hudExpanded) {
+            float textSize = resolvedSplitDeck ? Math.max(ch * 0.016f, 22f) : Math.max(ch * 0.024f, 22f);
+            hudTextPaint.setTextSize(textSize);
+            float dotR = Math.max(textSize * 0.24f, 5.5f);
+            float padX = Math.max(textSize * 0.55f, 12f);
+            float gap = Math.max(textSize * 0.35f, 8f);
+            float tw = hudTextPaint.measureText(shortLabel);
+            float pillW = padX + dotR * 2f + gap + tw + padX;
+            float pillH = Math.max(textSize * 1.72f, 38f);
+            float rad = pillH * 0.5f;
+
+            hudHitRect.set(anchorX, anchorY, anchorX + pillW, anchorY + pillH);
+            c.drawRoundRect(hudHitRect, rad, rad, hudBgPaint);
+            hudBorderPaint.setColor(0x55FFFFFF);
+            hudBorderPaint.setStrokeWidth(2f);
+            c.drawRoundRect(hudHitRect, rad, rad, hudBorderPaint);
+
+            float dotCx = anchorX + padX + dotR;
+            float cy = anchorY + pillH * 0.5f;
+            c.drawCircle(dotCx, cy, dotR, hudDotPaint);
+
+            Paint.FontMetrics fm = hudTextPaint.getFontMetrics();
+            float ty = cy - (fm.ascent + fm.descent) * 0.5f;
+            c.drawText(shortLabel, dotCx + dotR + gap, ty, hudTextPaint);
+        } else {
+            // Expanded translucent rounded card with full session details
+            float titleSize = resolvedSplitDeck ? Math.max(ch * 0.017f, 24f) : Math.max(ch * 0.026f, 24f);
+            float bodySize = titleSize * 0.88f;
+            float hintSize = titleSize * 0.76f;
+            float padX = Math.max(titleSize * 0.75f, 18f);
+            float padY = Math.max(titleSize * 0.60f, 14f);
+            float maxCardW = Math.min(cw - anchorX - 20f, cw * 0.72f);
+            if (maxCardW < 260f) maxCardW = Math.min(cw - 24f, 420f);
+
+            String[] rawLines = (detail != null && !detail.isEmpty() ? detail : shortLabel).split("\n");
+            List<String> lines = new ArrayList<>();
+            for (String ln : rawLines) {
+                if (ln != null && !ln.trim().isEmpty()) lines.add(ln.trim());
+            }
+            lines.add("点击此处收回");
+
+            float maxTextW = maxCardW - padX * 2f;
+            float contentW = 0f;
+            List<String> fitted = new ArrayList<>();
+            for (int i = 0; i < lines.size(); i++) {
+                Paint p = (i == 0) ? hudTextPaint : hudSubTextPaint;
+                float sz = (i == 0) ? titleSize : (i == lines.size() - 1 ? hintSize : bodySize);
+                p.setTextSize(sz);
+                String s = lines.get(i);
+                float w = p.measureText(s);
+                if (w > maxTextW) {
+                    int cut = p.breakText(s, true, Math.max(40f, maxTextW - p.measureText("…")), null);
+                    if (cut > 2 && cut < s.length()) {
+                        s = s.substring(0, cut) + "…";
+                        w = p.measureText(s);
+                    }
+                }
+                if (i == 0) w += titleSize * 0.9f; // room for status dot
+                if (w > contentW) contentW = w;
+                fitted.add(s);
+            }
+
+            float lineStep = bodySize * 1.42f;
+            float cardW = Math.min(maxCardW, Math.max(contentW + padX * 2f, 220f));
+            float cardH = padY * 2f + titleSize * 1.35f + Math.max(0, fitted.size() - 1) * lineStep;
+            float left = Math.min(anchorX, Math.max(12f, cw - cardW - 12f));
+            float top = Math.min(anchorY, Math.max(12f, (resolvedSplitDeck ? splitY : ch) - cardH - 12f));
+
+            hudHitRect.set(left, top, left + cardW, top + cardH);
+            c.drawRoundRect(hudHitRect, 18f, 18f, hudCardBgPaint);
+            hudBorderPaint.setColor(0xAA6C5CE7);
+            hudBorderPaint.setStrokeWidth(2.8f);
+            c.drawRoundRect(hudHitRect, 18f, 18f, hudBorderPaint);
+
+            float y = top + padY + titleSize;
+            for (int i = 0; i < fitted.size(); i++) {
+                String s = fitted.get(i);
+                if (i == 0) {
+                    float dotR = Math.max(titleSize * 0.25f, 6f);
+                    c.drawCircle(left + padX + dotR, y - titleSize * 0.32f, dotR, hudDotPaint);
+                    hudTextPaint.setTextSize(titleSize);
+                    hudTextPaint.setColor(dotColor);
+                    c.drawText(s, left + padX + dotR * 2f + 10f, y, hudTextPaint);
+                    hudTextPaint.setColor(0xFFE9EEFF);
+                    y += titleSize * 0.35f + lineStep;
+                } else if (i == fitted.size() - 1) {
+                    hudSubTextPaint.setTextSize(hintSize);
+                    hudSubTextPaint.setColor(0xFF8B97B8);
+                    c.drawText(s, left + padX, y, hudSubTextPaint);
+                    hudSubTextPaint.setColor(0xFFD5DFF5);
+                } else {
+                    hudSubTextPaint.setTextSize(bodySize);
+                    hudSubTextPaint.setColor(0xFFD5DFF5);
+                    c.drawText(s, left + padX, y, hudSubTextPaint);
+                    y += lineStep;
+                }
+            }
+        }
     }
 
     private void drawDirMarker(Canvas c, String glyph, float x, float y, boolean lit) {
@@ -702,10 +817,23 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-        if (!resolvedShowControls) return super.onTouchEvent(event);
         int action = event.getActionMasked();
         int idx = event.getActionIndex();
         int pid = event.getPointerId(idx);
+
+        // Tap on corner status pill / expanded card toggles expand/collapse cleanly (works in all layouts)
+        if ((action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && !hudHitRect.isEmpty()) {
+            float tx = event.getX(idx);
+            float ty = event.getY(idx);
+            float pad = 14f;
+            if (tx >= hudHitRect.left - pad && tx <= hudHitRect.right + pad
+                    && ty >= hudHitRect.top - pad && ty <= hudHitRect.bottom + pad) {
+                hudExpanded = !hudExpanded;
+                return true;
+            }
+        }
+
+        if (!resolvedShowControls) return super.onTouchEvent(event);
 
         switch (action) {
             case MotionEvent.ACTION_DOWN:

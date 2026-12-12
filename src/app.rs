@@ -95,6 +95,7 @@ struct ActiveGame {
     new_cheat_desc: String,
     new_cheat_code: String,
     show_hud: bool,
+    hud_expanded: bool,
     fps_window_start: Instant,
     fps_window_frames: u32,
     measured_fps: f32,
@@ -468,6 +469,7 @@ impl LanRetroApp {
             new_cheat_desc: String::new(),
             new_cheat_code: String::new(),
             show_hud: true,
+            hud_expanded: false,
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
             measured_fps: 60.0,
@@ -587,6 +589,7 @@ impl LanRetroApp {
             new_cheat_desc: String::new(),
             new_cheat_code: String::new(),
             show_hud: true,
+            hud_expanded: false,
             fps_window_start: Instant::now(),
             fps_window_frames: 0,
             measured_fps: 60.0,
@@ -751,6 +754,7 @@ impl LanRetroApp {
                                     new_cheat_desc: String::new(),
                                     new_cheat_code: String::new(),
                                     show_hud: true,
+                                    hud_expanded: false,
                                     fps_window_start: Instant::now(),
                                     fps_window_frames: 0,
                                     measured_fps: 60.0,
@@ -2489,13 +2493,22 @@ impl LanRetroApp {
                 }
             });
 
-        // Subtle top-left netplay HUD
-        if let AppScreen::Playing(ref game) = self.screen {
+        // Compact corner netplay HUD pill (click to expand full translucent card, click again to collapse)
+        if let AppScreen::Playing(ref mut game) = self.screen {
             if game.show_hud && !game.pause_menu_open {
-                let hud_text = match &game.mode {
-                    SessionMode::Solo => format!(
-                        "单人 | {} | {:.0} FPS ({:.1}ms) | ESC 菜单 | F11 全屏",
-                        game.title, game.measured_fps, game.last_core_ms
+                let (short_label, dot_color, detail_lines) = match &game.mode {
+                    SessionMode::Solo => (
+                        "1P".to_string(),
+                        Color32::from_rgb(0, 210, 190),
+                        vec![
+                            format!("单人模式 · 1P"),
+                            format!("游戏: {}", game.title),
+                            format!(
+                                "帧率: {:.0} FPS ({:.1}ms)   核心: {}",
+                                game.measured_fps, game.last_core_ms, game.core_id
+                            ),
+                            "快捷键: ESC 菜单 · F11 全屏 · 点击收回".to_string(),
+                        ],
                     ),
                     SessionMode::Host {
                         rollback, players, ..
@@ -2504,15 +2517,30 @@ impl LanRetroApp {
                             .local_seat
                             .map(|s| format!("{}P", s + 1))
                             .unwrap_or_else(|| "观战".into());
-                        format!(
-                            "主机 {} | {} ({}/{}人) | {:.0} FPS ({:.1}ms) | 回滚:{} | ESC 菜单",
-                            seat,
-                            game.title,
-                            players.len(),
-                            game.max_players,
-                            game.measured_fps,
-                            game.last_core_ms,
-                            rollback.rollback_count
+                        let p_list: Vec<String> = players
+                            .iter()
+                            .map(|p| {
+                                let ps = p.seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观".into());
+                                if p.is_host {
+                                    format!("{} {}", ps, p.nickname)
+                                } else {
+                                    format!("{} {}({}ms)", ps, p.nickname, p.ping_ms)
+                                }
+                            })
+                            .collect();
+                        (
+                            seat.clone(),
+                            Color32::from_rgb(80, 225, 145),
+                            vec![
+                                format!("主机 {} · {}/{}人", seat, players.len(), game.max_players),
+                                format!("游戏: {}", game.title),
+                                format!(
+                                    "帧率: {:.0} FPS ({:.1}ms)   核心: {}   回滚: {}",
+                                    game.measured_fps, game.last_core_ms, game.core_id, rollback.rollback_count
+                                ),
+                                format!("玩家: {}", p_list.join(" / ")),
+                                "ESC 菜单 · F11 全屏 · 点击收回".to_string(),
+                            ],
                         )
                     }
                     SessionMode::Client {
@@ -2525,28 +2553,101 @@ impl LanRetroApp {
                             .local_seat
                             .map(|s| format!("{}P", s + 1))
                             .unwrap_or_else(|| "观战".into());
-                        format!(
-                            "联机 {} | {} ({}人) | {:.0} FPS | {}ms | 回滚:{} | ESC 菜单",
-                            seat,
-                            game.title,
-                            players.len(),
-                            game.measured_fps,
-                            ping_ms,
-                            rollback.rollback_count
+                        let dot = if *ping_ms < 30 {
+                            Color32::from_rgb(80, 225, 145)
+                        } else if *ping_ms < 80 {
+                            Color32::from_rgb(255, 195, 70)
+                        } else {
+                            Color32::from_rgb(245, 95, 115)
+                        };
+                        let p_list: Vec<String> = players
+                            .iter()
+                            .map(|p| {
+                                let ps = p.seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观".into());
+                                format!("{} {}", ps, p.nickname)
+                            })
+                            .collect();
+                        (
+                            format!("{} · {}ms", seat, ping_ms),
+                            dot,
+                            vec![
+                                format!("分机 {} · {}人 · 延迟 {}ms", seat, players.len(), ping_ms),
+                                format!("游戏: {}", game.title),
+                                format!(
+                                    "帧率: {:.0} FPS ({:.1}ms)   核心: {}   回滚: {}",
+                                    game.measured_fps, game.last_core_ms, game.core_id, rollback.rollback_count
+                                ),
+                                format!("玩家: {}", p_list.join(" / ")),
+                                "ESC 菜单 · F11 全屏 · 点击收回".to_string(),
+                            ],
                         )
                     }
                 };
+
+                let expanded = game.hud_expanded;
+                let mut toggle_clicked = false;
                 egui::Area::new(egui::Id::new("netplay_hud"))
                     .fixed_pos(egui::pos2(10.0, 8.0))
+                    .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 145))
-                            .corner_radius(4.0)
-                            .inner_margin(egui::Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(hud_text).size(12.0).color(Color32::from_rgb(220, 235, 255)));
-                            });
+                        let frame = if expanded {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(12, 16, 28, 195))
+                                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(108, 92, 231, 170)))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                        } else {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(12, 16, 28, 145))
+                                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                        };
+                        let resp = frame.show(ui, |ui| {
+                            if !expanded {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(RichText::new("●").size(10.0).color(dot_color));
+                                    ui.label(
+                                        RichText::new(short_label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(235, 242, 255)),
+                                    );
+                                });
+                            } else {
+                                ui.set_max_width(360.0);
+                                for (idx, line) in detail_lines.iter().enumerate() {
+                                    let (sz, col) = if idx == 0 {
+                                        (13.0, dot_color)
+                                    } else if idx + 1 == detail_lines.len() {
+                                        (11.0, Color32::from_rgb(155, 168, 200))
+                                    } else {
+                                        (12.0, Color32::from_rgb(225, 234, 255))
+                                    };
+                                    let mut rt = RichText::new(line).size(sz).color(col);
+                                    if idx == 0 {
+                                        rt = rt.strong();
+                                    }
+                                    ui.label(rt);
+                                }
+                            }
+                        });
+                        let click_resp = ui.interact(
+                            resp.response.rect,
+                            egui::Id::new("netplay_hud_toggle"),
+                            egui::Sense::click(),
+                        );
+                        if click_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if click_resp.clicked() {
+                            toggle_clicked = true;
+                        }
                     });
+                if toggle_clicked {
+                    game.hud_expanded = !game.hud_expanded;
+                }
             }
         }
 
