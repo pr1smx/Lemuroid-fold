@@ -28,13 +28,9 @@ mkdir -p "$ICONSET_DIR"
 SRC_PNG="$PROJECT_ROOT/assets/icon.png"
 if [[ -f "$SRC_PNG" ]]; then
     for sz in 16 32 128 256 512; do
-        sips -z $sz $sz "$SRC_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+        sips -s format png -z $sz $sz "$SRC_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
         sz2=$((sz * 2))
-        if [[ $sz2 -le 512 ]]; then
-            sips -z $sz2 $sz2 "$SRC_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
-        else
-            cp "$SRC_PNG" "$ICONSET_DIR/icon_${sz}x${sz}@2x.png"
-        fi
+        sips -s format png -z $sz2 $sz2 "$SRC_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
     done
     iconutil -c icns "$ICONSET_DIR" -o "$PROJECT_ROOT/assets/LanRetro.icns"
 fi
@@ -72,7 +68,7 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleExecutable</key>
     <string>lanretro</string>
     <key>CFBundleIconFile</key>
-    <string>LanRetro</string>
+    <string>LanRetro.icns</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMinimumSystemVersion</key>
