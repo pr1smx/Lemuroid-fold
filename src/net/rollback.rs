@@ -41,6 +41,9 @@ pub struct RollbackEngine {
     host_confirmed: BTreeMap<u64, [u16; MAX_PLAYERS]>,
     /// Recent local inputs for UDP redundant retransmission
     local_history: BTreeMap<u64, u16>,
+    /// Last target frame stamped by `record_local_input` (guarantees strictly monotonic,
+    /// gap-free client input streams even under Wi-Fi packet jitter!)
+    last_local_target_frame: Option<u64>,
     /// Last known input per seat (for prediction)
     last_known: [u16; MAX_PLAYERS],
     /// Active seats (occupied by players); unoccupied seats are forced to 0
@@ -79,6 +82,7 @@ impl RollbackEngine {
             seat_confirmed: Default::default(),
             host_confirmed: BTreeMap::new(),
             local_history: BTreeMap::new(),
+            last_local_target_frame: None,
             last_known: [0; MAX_PLAYERS],
             occupied_seats: occupied,
             local_crcs: BTreeMap::new(),
@@ -101,6 +105,7 @@ impl RollbackEngine {
         }
         self.host_confirmed.clear();
         self.local_history.clear();
+        self.last_local_target_frame = None;
         self.local_crcs.clear();
         self.host_crcs.clear();
         self.last_known = [0; MAX_PLAYERS];
@@ -134,18 +139,44 @@ impl RollbackEngine {
         if seat >= MAX_PLAYERS {
             return None;
         }
-        // On Client: pace slightly behind/equal to host's latest confirmed frame so Host 1P
-        // inputs arrive BEFORE Client simulates (zero client rollbacks!), while stamping
-        // Client's own outgoing 2P input ahead of Host's live frame so it arrives ON TIME
-        // at Host (zero host rollbacks too!).
-        let base_frame = if self.is_host {
-            self.current_frame
+        // On Client: stamp outgoing 2P input ahead of Host's live frame so it arrives ON TIME
+        // at Host (zero host rollbacks), while guaranteeing STRICTLY MONOTONIC (+1) and
+        // GAP-FREE frame numbers even when Host packets arrive in Wi-Fi bursts (+0 / +2)!
+        // Without gap-filling, a 1-frame hole followed by a later release (`0`) causes Host
+        // to predict `0` inside the hole, splitting one clean D-pad press into multiple edges!
+        let target_frame = if self.is_host {
+            self.current_frame + self.input_delay
         } else {
-            self.current_frame.max(self.latest_host_frame.saturating_add(1))
+            let desired = self
+                .current_frame
+                .max(self.latest_host_frame.saturating_add(1))
+                + self.input_delay;
+            let tf = match self.last_local_target_frame {
+                Some(prev) => {
+                    // Advance at least +1 so we never collide with an already-sent frame,
+                    // unless we've drifted >4 frames ahead during a brief stall.
+                    if prev >= desired + 4 {
+                        prev
+                    } else {
+                        desired.max(prev + 1)
+                    }
+                }
+                None => desired,
+            };
+            if let Some(prev) = self.last_local_target_frame {
+                if tf > prev + 1 && tf - prev <= 16 {
+                    let prev_mask = self.local_history.get(&prev).copied().unwrap_or(raw_mask);
+                    for gap_f in (prev + 1)..tf {
+                        self.local_history.insert(gap_f, prev_mask);
+                        self.seat_confirmed[seat].insert(gap_f, prev_mask);
+                    }
+                }
+            }
+            tf
         };
-        let target_frame = base_frame + self.input_delay;
         self.local_history.insert(target_frame, raw_mask);
         self.seat_confirmed[seat].insert(target_frame, raw_mask);
+        self.last_local_target_frame = Some(target_frame);
         self.last_known[seat] = raw_mask;
         self.occupied_seats[seat] = true;
 
@@ -325,10 +356,12 @@ impl RollbackEngine {
             }
             if let Some(&m) = self.seat_confirmed[s].get(&frame) {
                 out[s] = m;
+            } else if let Some((_, &prev_m)) = self.seat_confirmed[s].range(..frame).next_back() {
+                // Strictly causal prediction: use the most recent confirmed input BEFORE `frame`.
+                // Never let a future frame's release (`last_known[s] = 0` from frame+2) leak
+                // backward into a missing frame and fabricate a fake 0->1 double-press!
+                out[s] = prev_m;
             } else {
-                // Always predict using the latest confirmed live input for this seat
-                // (never stale simulated_inputs[frame - 1], which would freeze 2P at 0
-                // whenever per-frame rollback is skipped on very large savestates!).
                 out[s] = self.last_known[s];
             }
         }
@@ -553,5 +586,53 @@ mod tests {
         assert_eq!(tf, 105);
         // Drift is relative to latest_host_frame (100 - 102 = -2)
         assert_eq!(rb.client_frame_drift(), -2);
+    }
+
+    #[test]
+    fn wifi_jitter_burst_never_splits_single_client_press_into_double_edge() {
+        let mut client = RollbackEngine::new(false, 2, 12, Some(1));
+        let mut host = RollbackEngine::new(true, 2, 12, Some(0));
+        client.reset_to_snapshot(100, Some(1));
+        host.current_frame = 100;
+        host.has_remote_players = true;
+
+        const RIGHT: u16 = 1 << 7;
+        // Simulate Wi-Fi jitter: host_frame arrives in bursts (100, 100, 102, 103, 105)
+        // while Client holds RIGHT for 4 ticks then releases (0) on tick 5.
+        let schedule = [
+            (100u64, RIGHT),
+            (100u64, RIGHT),
+            (102u64, RIGHT),
+            (103u64, RIGHT),
+            (105u64, 0u16),
+        ];
+        for (i, &(hf, mask)) in schedule.iter().enumerate() {
+            client.latest_host_frame = hf;
+            client.current_frame = 100 + i as u64;
+            let (_, win) = client.record_local_input(mask).unwrap();
+            host.ingest_client_inputs(1, &win);
+        }
+        // Host simulates frames 103..=108: MUST see one single contiguous RIGHT pulse with ZERO 0-holes!
+        let seq: Vec<u16> = (103..=108).map(|f| host.resolve_inputs_for_frame(f)[1]).collect();
+        let rising_edges = seq.windows(2).filter(|w| w[0] == 0 && w[1] == RIGHT).count()
+            + usize::from(seq[0] == RIGHT);
+        assert_eq!(
+            rising_edges, 1,
+            "Single client press must produce exactly 1 rising edge on Host, got seq={:?}",
+            seq
+        );
+    }
+
+    #[test]
+    fn host_causal_prediction_never_leaks_future_release_into_earlier_hole() {
+        let mut host = RollbackEngine::new(true, 2, 12, Some(0));
+        host.current_frame = 104;
+        // Even if a network drop leaves a hole at frame 104 while frame 106 already released to 0,
+        // frame 104 MUST causally predict from frame 103 (RIGHT), NOT future frame 106 (0)!
+        host.ingest_client_inputs(1, &[(103, 0x0080), (105, 0x0080), (106, 0)]);
+        assert_eq!(host.resolve_inputs_for_frame(103)[1], 0x0080);
+        assert_eq!(host.resolve_inputs_for_frame(104)[1], 0x0080);
+        assert_eq!(host.resolve_inputs_for_frame(105)[1], 0x0080);
+        assert_eq!(host.resolve_inputs_for_frame(106)[1], 0);
     }
 }

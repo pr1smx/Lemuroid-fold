@@ -109,6 +109,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private float stickKnobX, stickKnobY;
     private float stickTouchZoneMaxX, stickTouchZoneMinY;
     private int stickPointerId = -1;
+    private int stickDirMask = 0;
     // Maps pointerId -> bitmask of button indices (1 << btnIdx), supporting multi-button thumb-roll (A+B, C+D, etc.)
     private final SparseIntArray pointerToBtnBits = new SparseIntArray();
     private final List<TouchButton> buttons = new ArrayList<>();
@@ -1000,11 +1001,23 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (stickPointerId != -1) {
             float dx = stickKnobX - stickBaseX;
             float dy = stickKnobY - stickBaseY;
-            float dead = stickRadius * 0.22f;
-            if (dx < -dead) mask |= NativeBridge.BIT_LEFT;
-            if (dx > dead)  mask |= NativeBridge.BIT_RIGHT;
-            if (dy < -dead) mask |= NativeBridge.BIT_UP;
-            if (dy > dead)  mask |= NativeBridge.BIT_DOWN;
+            // Schmitt-trigger hysteresis prevents 1-pixel thumb jitter near deadzone from
+            // causing spurious double-taps in character select / menus.
+            float enterDead = stickRadius * 0.24f;
+            float exitDead = stickRadius * 0.16f;
+            int dir = 0;
+            boolean wasLeft = (stickDirMask & NativeBridge.BIT_LEFT) != 0;
+            boolean wasRight = (stickDirMask & NativeBridge.BIT_RIGHT) != 0;
+            boolean wasUp = (stickDirMask & NativeBridge.BIT_UP) != 0;
+            boolean wasDown = (stickDirMask & NativeBridge.BIT_DOWN) != 0;
+            if (dx < -(wasLeft ? exitDead : enterDead)) dir |= NativeBridge.BIT_LEFT;
+            if (dx > (wasRight ? exitDead : enterDead)) dir |= NativeBridge.BIT_RIGHT;
+            if (dy < -(wasUp ? exitDead : enterDead)) dir |= NativeBridge.BIT_UP;
+            if (dy > (wasDown ? exitDead : enterDead)) dir |= NativeBridge.BIT_DOWN;
+            stickDirMask = dir;
+            mask |= dir;
+        } else {
+            stickDirMask = 0;
         }
         touchInputMask = mask;
     }
