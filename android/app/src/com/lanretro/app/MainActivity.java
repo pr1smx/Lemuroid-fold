@@ -29,7 +29,9 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.Gravity;
+import android.view.Surface;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -114,6 +116,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private int layoutMode = GameView.LAYOUT_AUTO;
     private float splitRatio = 0.50f;
     private float overlayAlpha = 0.78f;
+    private boolean lockOrientation = false;
+    private int lockedOrientationValue = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
 
     private boolean turboEnabled = false;
     private int turboMask = 0; // Let user explicitly choose A / B / C / D or any combo
@@ -178,6 +182,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
 
         buildUi();
         applyControlPrefsToView();
+        if (lockOrientation) {
+            setRequestedOrientation(lockedOrientationValue);
+        }
         startAudioThread();
         uiHandler.post(pollTask);
     }
@@ -186,7 +193,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         if ("playing".equals(currentMode)) {
-            applyPlayingOrientation();
+            if (!lockOrientation) {
+                applyPlayingOrientation();
+            }
             applyControlPrefsToView();
         }
     }
@@ -195,6 +204,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         layoutMode = prefs.getInt("layout_mode", GameView.LAYOUT_AUTO);
         splitRatio = prefs.getFloat("split_ratio", 0.50f);
         overlayAlpha = prefs.getFloat("overlay_alpha", 0.78f);
+        lockOrientation = prefs.getBoolean("lock_orientation", false);
+        lockedOrientationValue = prefs.getInt("locked_orientation_value", ActivityInfo.SCREEN_ORIENTATION_LOCKED);
         turboEnabled = prefs.getBoolean("turbo_enabled", false);
         turboMask = prefs.getInt("turbo_mask", 0);
         turboAutoPlatform = prefs.getBoolean("turbo_auto_platform", true);
@@ -206,6 +217,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 .putInt("layout_mode", layoutMode)
                 .putFloat("split_ratio", splitRatio)
                 .putFloat("overlay_alpha", overlayAlpha)
+                .putBoolean("lock_orientation", lockOrientation)
+                .putInt("locked_orientation_value", lockedOrientationValue)
                 .putBoolean("turbo_enabled", turboEnabled)
                 .putInt("turbo_mask", turboMask)
                 .putBoolean("turbo_auto_platform", turboAutoPlatform)
@@ -291,7 +304,60 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         gameView.setTurboConfig(turboEnabled, turboMask, effectiveTurboMs());
     }
 
+    private int captureCurrentScreenOrientation() {
+        int rot = Surface.ROTATION_0;
+        try {
+            if (Build.VERSION.SDK_INT >= 30 && getDisplay() != null) {
+                rot = getDisplay().getRotation();
+            } else {
+                @SuppressWarnings("deprecation")
+                Display d = getWindowManager().getDefaultDisplay();
+                if (d != null) rot = d.getRotation();
+            }
+        } catch (Throwable ignored) {
+        }
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        boolean isWide = dm.widthPixels >= dm.heightPixels;
+        if (isWide) {
+            return (rot == Surface.ROTATION_180 || rot == Surface.ROTATION_270)
+                    ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+        } else {
+            return (rot == Surface.ROTATION_180 || rot == Surface.ROTATION_90)
+                    ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        }
+    }
+
+    private void setOrientationLockEnabled(boolean enable) {
+        lockOrientation = enable;
+        if (enable) {
+            lockedOrientationValue = captureCurrentScreenOrientation();
+            savePrefs();
+            // SCREEN_ORIENTATION_LOCKED freezes the exact current rotation immediately without flipping
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+            Toast.makeText(this, "🔒 已锁定当前屏幕方向（防误旋转卡顿）", Toast.LENGTH_SHORT).show();
+        } else {
+            lockedOrientationValue = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+            savePrefs();
+            if ("playing".equals(currentMode)) {
+                applyPlayingOrientation();
+            } else {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+            Toast.makeText(this, "🔓 已解除屏幕方向锁定", Toast.LENGTH_SHORT).show();
+        }
+        lastLobbySignature = "";
+        if (!"playing".equals(currentMode)) {
+            renderLobbyContent();
+        }
+    }
+
     private void applyPlayingOrientation() {
+        if (lockOrientation) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+            return;
+        }
         boolean isFoldableNow = isCurrentlySquareOrFoldable();
         if (layoutMode == GameView.LAYOUT_SLAB_OVERLAY || layoutMode == GameView.LAYOUT_GAMEPAD_ONLY) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
@@ -690,13 +756,17 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             lobbyRoot.setVisibility(View.GONE);
             gameView.setVisibility(View.GONE);
             connectingRoot.setVisibility(View.VISIBLE);
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            if (!lockOrientation) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
             applyImmersiveFullscreen(false);
         } else {
             connectingRoot.setVisibility(View.GONE);
             gameView.setVisibility(View.GONE);
             lobbyRoot.setVisibility(View.VISIBLE);
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            if (!lockOrientation) {
+                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            }
             applyImmersiveFullscreen(false);
             lastLobbySignature = "";
             renderLobbyContent();
@@ -1316,15 +1386,27 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         TextView tLaySub = new TextView(this);
         tLaySub.setText("当前模式: " + layoutModeName(layoutMode)
                 + "\n分屏比例: 上屏 " + Math.round(splitRatio * 100) + "% / 下手柄 " + Math.round((1f - splitRatio) * 100) + "%"
-                + "  |  直板按键透明度: " + Math.round(overlayAlpha * 100) + "%");
+                + "  |  直板按键透明度: " + Math.round(overlayAlpha * 100) + "%"
+                + "\n屏幕方向锁定: " + (lockOrientation ? "🔒 已锁定当前方向（防误触旋转）" : "🔓 自动随重力旋转"));
         tLaySub.setTextColor(ACCENT_CYAN);
         tLaySub.setTextSize(12.5f);
         tLaySub.setPadding(0, dp(6), 0, dp(10));
         layoutCard.addView(tLaySub);
 
-        Button btnEditLayout = makeBtn("📐 调整折叠分屏 / 直板布局", ACCENT);
+        LinearLayout layBtnRow = new LinearLayout(this);
+        layBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnEditLayout = makeBtn("📐 调整布局", ACCENT);
         btnEditLayout.setOnClickListener(v -> showLayoutSettingsDialog());
-        layoutCard.addView(btnEditLayout);
+        LinearLayout.LayoutParams lpLay1 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        lpLay1.rightMargin = dp(8);
+        layBtnRow.addView(btnEditLayout, lpLay1);
+
+        Button btnLockOri = makeBtn(lockOrientation ? "🔒 解除方向锁定" : "🔓 锁定当前方向",
+                lockOrientation ? ACCENT_WARN : 0xFF2B3048);
+        if (lockOrientation) btnLockOri.setTextColor(0xFF1A1205);
+        btnLockOri.setOnClickListener(v -> setOrientationLockEnabled(!lockOrientation));
+        layBtnRow.addView(btnLockOri, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        layoutCard.addView(layBtnRow);
         contentHost.addView(layoutCard);
 
         // 2. Desktop-parity Turbo card
@@ -2187,6 +2269,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         String gameTitle = lastStatus.optString("game_title", "游戏中");
 
         java.util.List<String> items = new java.util.ArrayList<>();
+        items.add(lockOrientation
+                ? "🔒 屏幕方向已锁定（点击解除锁定）"
+                : "🔓 锁定当前屏幕方向（防横竖误旋转卡住）");
         items.add("📐 折叠屏/直板布局 (" + layoutModeName(layoutMode) + ")");
         items.add("⚡ 连发设置 (" + describeTurboSummary() + ")");
         items.add("🪑 切换座位 (1P~4P / 观战)");
@@ -2202,7 +2287,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 .setTitle("菜单 — " + gameTitle)
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     String chosen = items.get(which);
-                    if (chosen.startsWith("📐")) {
+                    if (chosen.startsWith("🔒") || chosen.startsWith("🔓")) {
+                        setOrientationLockEnabled(!lockOrientation);
+                    } else if (chosen.startsWith("📐")) {
                         showLayoutSettingsDialog();
                     } else if (chosen.startsWith("⚡")) {
                         showTurboSettingsDialog();
@@ -2324,6 +2411,13 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         });
         box.addView(sbAlpha);
 
+        // Lock current screen orientation toggle (prevents accidental flip/freeze while playing)
+        CheckBox cbLockOri = new CheckBox(this);
+        cbLockOri.setText("🔒 锁定当前屏幕方向（防止横竖/倒置误触旋转导致卡住）");
+        cbLockOri.setChecked(lockOrientation);
+        cbLockOri.setPadding(0, dp(10), 0, dp(4));
+        box.addView(cbLockOri);
+
         new AlertDialog.Builder(this)
                 .setTitle("📐 折叠屏 / 直板屏布局设置")
                 .setView(sv)
@@ -2331,13 +2425,29 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                     layoutMode = tempMode[0];
                     splitRatio = tempSplit[0];
                     overlayAlpha = tempAlpha[0];
+                    boolean newLock = cbLockOri.isChecked();
+                    boolean lockChanged = (newLock != lockOrientation);
+                    lockOrientation = newLock;
+                    if (lockOrientation) {
+                        lockedOrientationValue = captureCurrentScreenOrientation();
+                    } else {
+                        lockedOrientationValue = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
+                    }
                     savePrefs();
-                    if ("playing".equals(currentMode)) {
+                    if (lockOrientation) {
+                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LOCKED);
+                    } else if ("playing".equals(currentMode)) {
                         applyPlayingOrientation();
+                    } else if (lockChanged) {
+                        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
                     }
                     applyControlPrefsToView();
                     lastLobbySignature = "";
-                    Toast.makeText(this, "已应用: " + layoutModeName(layoutMode), Toast.LENGTH_SHORT).show();
+                    if (!"playing".equals(currentMode)) {
+                        renderLobbyContent();
+                    }
+                    Toast.makeText(this, "已应用: " + layoutModeName(layoutMode)
+                            + (lockOrientation ? "（已锁定当前方向）" : ""), Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("取消", null)
                 .show();
