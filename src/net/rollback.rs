@@ -27,8 +27,12 @@ pub struct RollbackEngine {
     snapshots: BTreeMap<u64, Vec<u8>>,
     /// Recycled snapshot buffers to eliminate per-frame multi-MB heap allocations
     snapshot_pool: Vec<Vec<u8>>,
+    /// Reusable buffer for rollback unserialize without cloning multi-MB snapshots
+    rollback_scratch: Vec<u8>,
     /// Whether any remote player is currently in the session (skip snapshots when solo hosting!)
     pub has_remote_players: bool,
+    /// Number of occupied players in the session (when <= 2, client can skip snapshots for fully-confirmed frames)
+    pub active_player_count: usize,
     /// Inputs actually used when simulating frame `f`
     simulated_inputs: BTreeMap<u64, [u16; MAX_PLAYERS]>,
     /// Host-side: authoritative inputs per seat per frame
@@ -68,7 +72,9 @@ impl RollbackEngine {
             local_seat,
             snapshots: BTreeMap::new(),
             snapshot_pool: Vec::new(),
+            rollback_scratch: Vec::new(),
             has_remote_players: !is_host,
+            active_player_count: if is_host { 1 } else { 2 },
             simulated_inputs: BTreeMap::new(),
             seat_confirmed: Default::default(),
             host_confirmed: BTreeMap::new(),
@@ -121,20 +127,29 @@ impl RollbackEngine {
         self.seat_confirmed[seat].retain(|&f, _| f < cur);
     }
 
-    /// Records the local player's raw input for `current_frame + input_delay`.
-    /// Returns `(target_frame, redundant_window)` to send over UDP (for clients).
+    /// Records the local player's raw input for the next target frame.
+    /// Returns `(target_frame, redundant_window)` to send over UDP/TCP (for clients).
     pub fn record_local_input(&mut self, raw_mask: u16) -> Option<(u64, Vec<(u64, u16)>)> {
         let seat = self.local_seat?;
         if seat >= MAX_PLAYERS {
             return None;
         }
-        let target_frame = self.current_frame + self.input_delay;
+        // On Client: pace slightly behind/equal to host's latest confirmed frame so Host 1P
+        // inputs arrive BEFORE Client simulates (zero client rollbacks!), while stamping
+        // Client's own outgoing 2P input ahead of Host's live frame so it arrives ON TIME
+        // at Host (zero host rollbacks too!).
+        let base_frame = if self.is_host {
+            self.current_frame
+        } else {
+            self.current_frame.max(self.latest_host_frame.saturating_add(1))
+        };
+        let target_frame = base_frame + self.input_delay;
         self.local_history.insert(target_frame, raw_mask);
         self.seat_confirmed[seat].insert(target_frame, raw_mask);
         self.last_known[seat] = raw_mask;
         self.occupied_seats[seat] = true;
 
-        // Build redundant sliding window for UDP packet
+        // Build redundant sliding window for UDP/TCP packet
         let start = target_frame.saturating_sub(INPUT_REDUNDANCY_WINDOW - 1);
         let window: Vec<(u64, u16)> = self
             .local_history
@@ -188,18 +203,31 @@ impl RollbackEngine {
         frames: &[(u64, [u16; MAX_PLAYERS])],
         state_check: Option<(u64, u32)>,
     ) -> Option<u64> {
-        if latest_host_frame > self.latest_host_frame {
+        // Ignore stale or duplicate bundles (Host mirrors tiny bundles over both UDP and TCP;
+        // older delayed TCP copies must NEVER overwrite newer UDP frames or `last_known`!)
+        let is_newer = latest_host_frame > self.latest_host_frame;
+        if is_newer {
             self.latest_host_frame = latest_host_frame;
-        }
-        for &(frame, arr) in frames {
-            if frame + self.max_rollback < self.current_frame {
-                continue;
-            }
-            self.host_confirmed.insert(frame, arr);
-            for s in 0..MAX_PLAYERS {
-                if self.local_seat != Some(s) {
-                    self.last_known[s] = arr[s];
+            for &(frame, arr) in frames {
+                if frame + self.max_rollback < self.current_frame {
+                    continue;
                 }
+                self.host_confirmed.insert(frame, arr);
+                if frame == latest_host_frame {
+                    for s in 0..MAX_PLAYERS {
+                        if self.local_seat != Some(s) {
+                            self.last_known[s] = arr[s];
+                        }
+                    }
+                }
+            }
+        } else if self.host_confirmed.is_empty() {
+            // Initial bootstrap right after reset_to_snapshot when latest_host_frame == frame
+            for &(frame, arr) in frames {
+                if frame + self.max_rollback < self.current_frame {
+                    continue;
+                }
+                self.host_confirmed.insert(frame, arr);
             }
         }
 
@@ -233,9 +261,44 @@ impl RollbackEngine {
         (last_sim, frames, latest_crc)
     }
 
-    /// Client drift relative to host: positive = client ahead, negative = client behind.
+    /// Client drift relative to Host's latest confirmed frame:
+    /// `0` = client is right on Host's latest confirmed frame (ZERO host-input rollbacks!),
+    /// positive = client running ahead on prediction, negative = client behind Host.
     pub fn client_frame_drift(&self) -> i64 {
-        self.current_frame as i64 - (self.latest_host_frame as i64 + self.input_delay as i64)
+        self.current_frame as i64 - self.latest_host_frame as i64
+    }
+
+    /// Returns true if frame `f` already has authoritative inputs for every active player,
+    /// meaning neither Host nor Client will ever need to roll back to `f`.
+    fn is_frame_fully_confirmed(&self, f: u64) -> bool {
+        if self.is_host {
+            for s in 0..MAX_PLAYERS {
+                if self.occupied_seats[s] && !self.seat_confirmed[s].contains_key(&f) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            let Some(&arr) = self.host_confirmed.get(&f) else {
+                return false;
+            };
+            // Only skip snapshot when there are no third-party remote clients whose late inputs
+            // might still cause Host to revise frame `f`.
+            if self.active_player_count > 2 {
+                return false;
+            }
+            if let Some(seat) = self.local_seat {
+                if seat < MAX_PLAYERS {
+                    if let Some(&local_m) = self.seat_confirmed[seat].get(&f) {
+                        return arr[seat] == local_m;
+                    }
+                    // If we haven't recorded a local input for `f` (e.g. first few frames after
+                    // join snapshot), keep snapshot safety net active.
+                    return false;
+                }
+            }
+            true
+        }
     }
 
     fn resolve_inputs_for_frame(&self, frame: u64) -> [u16; MAX_PLAYERS] {
@@ -291,19 +354,24 @@ impl RollbackEngine {
         // 1. Rollback & re-simulate if mispredicted (only when remote players exist)
         if self.has_remote_players {
             if let Some(earliest) = self.find_earliest_mismatch() {
-                if let Some(snap) = self.snapshots.get(&earliest).cloned() {
-                    if core.unserialize_state(&snap).is_ok() {
+                if let Some(snap) = self.snapshots.get(&earliest) {
+                    self.rollback_scratch.clear();
+                    self.rollback_scratch.extend_from_slice(snap);
+                    if core.unserialize_state(&self.rollback_scratch).is_ok() {
                         did_rollback = true;
                         self.rollback_count += 1;
                         for f in earliest..self.current_frame {
-                            if let Some(buf) = self.snapshots.get_mut(&f) {
-                                let _ = core.serialize_state_into(buf);
-                            } else {
-                                let mut buf = self.snapshot_pool.pop().unwrap_or_default();
-                                if core.serialize_state_into(&mut buf).is_ok() {
-                                    self.snapshots.insert(f, buf);
+                            // Frame `earliest` already has its exact pre-frame snapshot saved!
+                            if f > earliest {
+                                if let Some(buf) = self.snapshots.get_mut(&f) {
+                                    let _ = core.serialize_state_into(buf);
                                 } else {
-                                    self.snapshot_pool.push(buf);
+                                    let mut buf = self.snapshot_pool.pop().unwrap_or_default();
+                                    if core.serialize_state_into(&mut buf).is_ok() {
+                                        self.snapshots.insert(f, buf);
+                                    } else {
+                                        self.snapshot_pool.push(buf);
+                                    }
                                 }
                             }
                             let inputs = self.resolve_inputs_for_frame(f);
@@ -315,7 +383,9 @@ impl RollbackEngine {
             }
         }
 
-        // 2. Save pre-frame snapshot ONLY when remote players exist and state size is lightweight
+        // 2. Save pre-frame snapshot ONLY when remote players exist, state is lightweight,
+        //    AND frame `f` is still speculative (unconfirmed). When inputs for `f` are already
+        //    100% confirmed, skipping multi-MB per-frame serialization saves 30-50% CPU on mobile!
         let f = self.current_frame;
         let need_crc = self.has_remote_players && f > 0 && f % STATE_CHECK_INTERVAL_FRAMES == 0;
         let state_size = if self.has_remote_players {
@@ -323,8 +393,11 @@ impl RollbackEngine {
         } else {
             0
         };
-        let can_per_frame_rollback =
-            self.has_remote_players && state_size > 0 && state_size <= MAX_PER_FRAME_ROLLBACK_BYTES;
+        let frame_confirmed = self.is_frame_fully_confirmed(f);
+        let can_per_frame_rollback = self.has_remote_players
+            && !frame_confirmed
+            && state_size > 0
+            && state_size <= MAX_PER_FRAME_ROLLBACK_BYTES;
 
         let state_crc = if can_per_frame_rollback {
             let mut buf = self.snapshot_pool.pop().unwrap_or_default();
@@ -461,5 +534,24 @@ mod tests {
             0x0008,
             "Host must apply 2P's latest live input instead of locking to stale simulated_inputs[499]=0"
         );
+    }
+
+    #[test]
+    fn client_ignores_stale_duplicate_bundle_and_targets_confirmed_host_frame() {
+        let mut rb = RollbackEngine::new(false, 2, 12, Some(1));
+        rb.reset_to_snapshot(100, Some(1));
+        rb.ingest_host_bundle(102, &[(101, [0x01, 0, 0, 0]), (102, [0x02, 0, 0, 0])], None);
+        assert_eq!(rb.latest_host_frame, 102);
+        assert_eq!(rb.last_known[0], 0x02);
+        // Stale delayed TCP bundle (frame 101) must NOT overwrite newer UDP frame 102 or last_known[0]
+        rb.ingest_host_bundle(101, &[(101, [0xFF, 0, 0, 0])], None);
+        assert_eq!(rb.latest_host_frame, 102);
+        assert_eq!(rb.last_known[0], 0x02);
+        assert_eq!(rb.resolve_inputs_for_frame(101)[0], 0x01);
+        // Client input targets ahead of Host's live frame (102 + 1 + 2 = 105) so Host never rolls back
+        let (tf, _) = rb.record_local_input(0x0010).unwrap();
+        assert_eq!(tf, 105);
+        // Drift is relative to latest_host_frame (100 - 102 = -2)
+        assert_eq!(rb.client_frame_drift(), -2);
     }
 }

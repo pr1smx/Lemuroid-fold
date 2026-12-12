@@ -872,6 +872,7 @@ impl LanRetroApp {
                                     }
                                 }
                                 rollback.has_remote_players = new_players.iter().any(|p| !p.is_host);
+                                rollback.active_player_count = new_players.iter().filter(|p| p.seat.is_some()).count().max(1);
                                 rollback.set_occupied_seats(occ);
                                 *players = new_players;
                             }
@@ -934,6 +935,7 @@ impl LanRetroApp {
                                         rollback.local_seat = p.seat.map(|s| s as usize);
                                     }
                                 }
+                                rollback.active_player_count = new_players.iter().filter(|p| p.seat.is_some()).count().max(1);
                                 *players = new_players;
                             }
                             ClientEvent::PingUpdated(rtt) => {
@@ -967,17 +969,18 @@ impl LanRetroApp {
                 let target_fps = game.core.fps();
                 let frame_time = 1.0 / target_fps;
 
-                // Smooth 60Hz VSync lock: eliminates periodic 0-frame/2-frame stutter for 59.18Hz/60.09Hz cores
-                let is_standard_60hz_tick = matches!(game.mode, SessionMode::Solo | SessionMode::Host { .. })
+                // Smooth 60Hz VSync lock in Solo (or Host with no remote players); in active netplay,
+                // keep exact core FPS on Host and smooth PLL micro-pacing on Client so 60Hz/120Hz
+                // displays stay 100% locked together without stutter bursts!
+                let is_solo_like = match &game.mode {
+                    SessionMode::Solo => true,
+                    SessionMode::Host { rollback, .. } => !rollback.has_remote_players,
+                    SessionMode::Client { .. } => false,
+                };
+                let is_standard_60hz_tick = is_solo_like
                     && (57.0..=62.5).contains(&target_fps)
-                    && (0.0135..=0.0205).contains(&dt)
+                    && (0.0145..=0.0195).contains(&dt)
                     && game.frame_accumulator < frame_time * 1.5;
-
-                if is_standard_60hz_tick {
-                    game.frame_accumulator = frame_time;
-                } else {
-                    game.frame_accumulator += dt;
-                }
 
                 // Sample local input (suppressed while typing or capturing keybind in pause menu)
                 let bindings = self.config.keymaps.bindings_for(Some(&game.core_id)).clone();
@@ -988,23 +991,41 @@ impl LanRetroApp {
                     self.input.sample_local(ctx, &bindings)
                 };
 
-                let max_steps_this_tick = match &game.mode {
+                let (eff_frame_time, max_steps_this_tick) = match &game.mode {
                     SessionMode::Client { rollback, .. } => {
                         let drift = rollback.client_frame_drift();
-                        if drift > 2 {
-                            0 // Slightly ahead of host -> wait 1 frame to lock step
-                        } else if drift < -2 {
-                            3 // Behind host -> catch up swiftly
+                        if drift >= 4 {
+                            (frame_time * 1.15, 0)
+                        } else if drift == 3 {
+                            (frame_time * 1.12, 1)
+                        } else if drift == 2 {
+                            (frame_time * 1.06, 1)
+                        } else if drift == 1 {
+                            (frame_time * 1.025, 1)
+                        } else if drift == 0 {
+                            (frame_time, 1)
+                        } else if drift == -1 {
+                            (frame_time * 0.975, 1)
+                        } else if drift == -2 {
+                            (frame_time * 0.93, 2)
+                        } else if drift >= -6 {
+                            (frame_time * 0.86, 2)
                         } else {
-                            2
+                            (frame_time * 0.80, 3)
                         }
                     }
-                    _ => 2,
+                    _ => (frame_time, 2),
                 };
 
+                if is_standard_60hz_tick {
+                    game.frame_accumulator = eff_frame_time;
+                } else {
+                    game.frame_accumulator += dt;
+                }
+
                 let mut steps = 0;
-                while game.frame_accumulator >= frame_time && steps < max_steps_this_tick {
-                    game.frame_accumulator -= frame_time;
+                while game.frame_accumulator >= eff_frame_time && steps < max_steps_this_tick {
+                    game.frame_accumulator -= eff_frame_time;
                     steps += 1;
 
                     let local_mask = self.input.apply_turbo(

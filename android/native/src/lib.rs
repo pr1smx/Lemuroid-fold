@@ -270,7 +270,9 @@ impl Engine {
             self.config.room_name = room_name.clone();
             match rom_sync::collect_required_files(&rom_path, &core_id, &eff_paths) {
                 Ok((primary_rel, hosted_files)) => {
-                    let eff_delay = if matches!(core_id.as_str(), "pcsx_rearmed" | "mednafen_psx") { 2 } else { 1 };
+                    // 2-frame input delay (33ms) absorbs mobile Wi-Fi jitter cleanly so BOTH Host
+                    // and Client run with ~0 rollbacks across 60Hz/90Hz/120Hz phones!
+                    let eff_delay = 2;
                     let params = HostStartParams {
                         room_name: room_name.clone(),
                         host_name: self.config.nickname.clone(),
@@ -429,6 +431,7 @@ impl Engine {
                                     assigned_seat.map(|s| s as usize),
                                 );
                                 rollback.reset_to_snapshot(frame, assigned_seat.map(|s| s as usize));
+                                rollback.active_player_count = players.iter().filter(|p| p.seat.is_some()).count().max(1);
 
                                 let eff_paths = self.effective_paths();
                                 let rel = eff_paths.relative_rom_path(&local_rom_path).unwrap_or_default();
@@ -545,6 +548,7 @@ impl Engine {
                                     if p.is_host { rollback.local_seat = p.seat.map(|s| s as usize); }
                                 }
                                 rollback.has_remote_players = new_players.iter().any(|p| !p.is_host);
+                                rollback.active_player_count = new_players.iter().filter(|p| p.seat.is_some()).count().max(1);
                                 rollback.set_occupied_seats(occ);
                                 *players = new_players;
                             }
@@ -590,6 +594,7 @@ impl Engine {
                                         rollback.local_seat = p.seat.map(|s| s as usize);
                                     }
                                 }
+                                rollback.active_player_count = new_players.iter().filter(|p| p.seat.is_some()).count().max(1);
                                 *players = new_players;
                             }
                             ClientEvent::PingUpdated(rtt) => *ping_ms = rtt,
@@ -613,30 +618,61 @@ impl Engine {
 
             let target_fps = game.core.fps();
             let frame_time = 1.0 / target_fps;
-            let smooth_60 = matches!(game.mode, SessionMode::Solo | SessionMode::Host { .. })
+
+            // Only lock to display tick in Solo (or Host with zero remote players).
+            // In active LAN netplay, BOTH Host and Client MUST advance at exact core `target_fps`
+            // (e.g. 59.1856 Hz Neo Geo, 59.17 Hz PGM, 60.0 Hz CPS/PS1) so a 120Hz foldable Host
+            // NEVER runs faster than a 60Hz Client!
+            let is_solo_like = match &game.mode {
+                SessionMode::Solo => true,
+                SessionMode::Host { rollback, .. } => !rollback.has_remote_players,
+                SessionMode::Client { .. } => false,
+            };
+            let smooth_60 = is_solo_like
                 && (57.0..=62.5).contains(&target_fps)
-                && (0.0135..=0.0205).contains(&dt)
+                && (0.0145..=0.0195).contains(&dt)
                 && game.frame_accumulator < frame_time * 1.5;
+
+            // Smooth PLL micro-pacing for Client: gently speeds up / slows down by 3-7% instead
+            // of harsh 0-step freezes or 3-step CPU spikes!
+            let (eff_frame_time, max_steps) = match &game.mode {
+                SessionMode::Client { rollback, .. } => {
+                    let drift = rollback.client_frame_drift();
+                    if drift >= 4 {
+                        (frame_time * 1.15, 0)
+                    } else if drift == 3 {
+                        (frame_time * 1.12, 1)
+                    } else if drift == 2 {
+                        (frame_time * 1.06, 1)
+                    } else if drift == 1 {
+                        (frame_time * 1.025, 1)
+                    } else if drift == 0 {
+                        (frame_time, 1)
+                    } else if drift == -1 {
+                        (frame_time * 0.975, 1)
+                    } else if drift == -2 {
+                        (frame_time * 0.93, 2)
+                    } else if drift >= -6 {
+                        (frame_time * 0.86, 2)
+                    } else {
+                        (frame_time * 0.80, 3)
+                    }
+                }
+                _ => (frame_time, 2),
+            };
+
             if smooth_60 {
-                game.frame_accumulator = frame_time;
+                game.frame_accumulator = eff_frame_time;
             } else {
                 game.frame_accumulator += dt;
             }
-
-            let max_steps = match &game.mode {
-                SessionMode::Client { rollback, .. } => {
-                    let drift = rollback.client_frame_drift();
-                    if drift > 2 { 0 } else if drift < -2 { 3 } else { 2 }
-                }
-                _ => 2,
-            };
 
             let period = (((turbo_interval_ms.clamp(33, 350) as f64) * target_fps / 1000.0).round() as u32).max(2);
             let on_frames = (period / 2).max(1);
 
             let mut steps = 0;
-            while game.frame_accumulator >= frame_time && steps < max_steps {
-                game.frame_accumulator -= frame_time;
+            while game.frame_accumulator >= eff_frame_time && steps < max_steps {
+                game.frame_accumulator -= eff_frame_time;
                 steps += 1;
 
                 // Apply frame-accurate hold-to-turbo, while preserving simultaneous multi-button
@@ -831,54 +867,67 @@ impl Engine {
             toasts: Vec<String>,
         }
 
-        let rooms: Vec<RoomDto> = self
-            .discovered_rooms
-            .lock()
-            .map(|m| {
-                let mut list: Vec<RoomDto> = m
-                    .values()
-                    .map(|r| RoomDto {
-                        room_name: r.beacon.room_name.clone(),
-                        host_name: r.beacon.host_name.clone(),
-                        host_ip: r.host_ip.to_string(),
-                        control_port: r.beacon.control_port,
-                        core_id: r.beacon.core_id.clone(),
-                        game_title: r.beacon.game_title.clone(),
-                        player_count: r.beacon.player_count,
-                        max_players: r.beacon.max_players,
-                    })
-                    .collect();
-                list.sort_by(|a, b| a.room_name.cmp(&b.room_name));
-                list
-            })
-            .unwrap_or_default();
+        let is_playing = matches!(self.screen, AppScreen::Playing(_));
+
+        // While playing, skip serializing the entire game library / cores / rooms every 350ms
+        // so we don't block the render thread on ENGINE mutex or trigger Android UI GC spikes!
+        let rooms: Vec<RoomDto> = if is_playing {
+            Vec::new()
+        } else {
+            self.discovered_rooms
+                .lock()
+                .map(|m| {
+                    let mut list: Vec<RoomDto> = m
+                        .values()
+                        .map(|r| RoomDto {
+                            room_name: r.beacon.room_name.clone(),
+                            host_name: r.beacon.host_name.clone(),
+                            host_ip: r.host_ip.to_string(),
+                            control_port: r.beacon.control_port,
+                            core_id: r.beacon.core_id.clone(),
+                            game_title: r.beacon.game_title.clone(),
+                            player_count: r.beacon.player_count,
+                            max_players: r.beacon.max_players,
+                        })
+                        .collect();
+                    list.sort_by(|a, b| a.room_name.cmp(&b.room_name));
+                    list
+                })
+                .unwrap_or_default()
+        };
 
         let dm = self.config.name_display_mode;
-        let games: Vec<GameDto> = self
-            .local_games
-            .iter()
-            .map(|g| GameDto {
-                title: g.display_name(dm),
-                file_stem: g.title.clone(),
-                path: g.path.to_string_lossy().to_string(),
-                rel_path: g.rel_path.clone(),
-                subdir: g.subdir.clone(),
-                folder_path: g.folder_path.clone(),
-                core_id: g.recommended_core.clone(),
-                size_mb: (g.size_bytes as f32) / 1048576.0,
-                favorite: self.config.is_favorite(&g.path, &g.rel_path),
-            })
-            .collect();
+        let games: Vec<GameDto> = if is_playing {
+            Vec::new()
+        } else {
+            self.local_games
+                .iter()
+                .map(|g| GameDto {
+                    title: g.display_name(dm),
+                    file_stem: g.title.clone(),
+                    path: g.path.to_string_lossy().to_string(),
+                    rel_path: g.rel_path.clone(),
+                    subdir: g.subdir.clone(),
+                    folder_path: g.folder_path.clone(),
+                    core_id: g.recommended_core.clone(),
+                    size_mb: (g.size_bytes as f32) / 1048576.0,
+                    favorite: self.config.is_favorite(&g.path, &g.rel_path),
+                })
+                .collect()
+        };
 
-        let cores: Vec<CoreDto> = self
-            .installed_cores
-            .iter()
-            .map(|c| CoreDto {
-                id: c.id.clone(),
-                name: c.display_name.clone(),
-                category: c.category.label().to_string(),
-            })
-            .collect();
+        let cores: Vec<CoreDto> = if is_playing {
+            Vec::new()
+        } else {
+            self.installed_cores
+                .iter()
+                .map(|c| CoreDto {
+                    id: c.id.clone(),
+                    name: c.display_name.clone(),
+                    category: c.category.label().to_string(),
+                })
+                .collect()
+        };
 
         let toasts = std::mem::take(&mut self.toasts);
 
@@ -892,14 +941,14 @@ impl Engine {
                 GameNameDisplayMode::FileNameOnly => 2,
             },
             local_ips: self.local_ips.clone(),
-            roms_dir: self.active_roms_dir().to_string_lossy().to_string(),
-            custom_rom_dir: self.config.custom_rom_dir.clone().unwrap_or_default(),
-            ps1_bios_present: catalog::has_ps1_bios(&self.paths.system),
+            roms_dir: if is_playing { String::new() } else { self.active_roms_dir().to_string_lossy().to_string() },
+            custom_rom_dir: if is_playing { String::new() } else { self.config.custom_rom_dir.clone().unwrap_or_default() },
+            ps1_bios_present: if is_playing { false } else { catalog::has_ps1_bios(&self.paths.system) },
             rooms,
             games,
             cores,
-            favorites: self.config.favorites.clone(),
-            recent_games: self.config.recent_games.clone(),
+            favorites: if is_playing { Vec::new() } else { self.config.favorites.clone() },
+            recent_games: if is_playing { Vec::new() } else { self.config.recent_games.clone() },
             connect_room: String::new(),
             connect_status: String::new(),
             progress: None,
@@ -1186,6 +1235,22 @@ pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeLeaveGame(
             eng.leave_current_game("主动退出");
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeGetTargetFrameTimeNs(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jlong {
+    if let Ok(guard) = engine_lock().lock() {
+        if let Some(ref eng) = *guard {
+            if let AppScreen::Playing(ref g) = eng.screen {
+                let fps = g.core.fps().clamp(24.0, 120.0);
+                return (1_000_000_000.0 / fps).round() as jlong;
+            }
+        }
+    }
+    16_666_667
 }
 
 #[unsafe(no_mangle)]

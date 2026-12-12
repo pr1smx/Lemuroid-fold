@@ -30,6 +30,7 @@ public final class NativeBridge {
     public static native void nativeStartLocalGame(String romPath, String coreId, boolean hostLan, String roomName);
     public static native void nativeJoinRoom(String hostIp, int port, String roomLabel);
     public static native void nativeLeaveGame();
+    public static native long nativeGetTargetFrameTimeNs();
     public static native long nativeStepFrame(int inputMask, int turboMask, int turboIntervalMs);
     public static native int nativeCopyFrameArgb(int[] dst);
     public static native int nativePullAudio(short[] dst);

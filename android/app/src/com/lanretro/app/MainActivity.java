@@ -78,6 +78,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private static final int TEXT_SUB    = 0xFF9AA3C2;
 
     private WifiManager.MulticastLock multicastLock;
+    private WifiManager.WifiLock wifiLock;
     private SharedPreferences prefs;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
@@ -115,9 +116,10 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private float overlayAlpha = 0.78f;
 
     private boolean turboEnabled = false;
-    private int turboMask = NativeBridge.BIT_B | NativeBridge.BIT_A; // Default A + B
+    private int turboMask = 0; // Let user explicitly choose A / B / C / D or any combo
     private boolean turboAutoPlatform = true;
     private int turboCustomMs = 100;
+    private String lastPlayingCoreId = "";
 
     // Audio thread
     private volatile boolean audioRunning = false;
@@ -143,13 +145,21 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         loadPrefs();
 
-        // Acquire Wi-Fi multicast lock so LAN UDP broadcasts/multicasts reach Android
+        // Acquire Wi-Fi multicast lock + low-latency Wi-Fi lock (prevents MIUI/HyperOS/One UI
+        // DTIM Wi-Fi power-save batching that causes 40-80ms client netplay stutter!)
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
                 multicastLock = wm.createMulticastLock("LanRetroDiscovery");
                 multicastLock.setReferenceCounted(true);
                 multicastLock.acquire();
+
+                int lockMode = (Build.VERSION.SDK_INT >= 29)
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                wifiLock = wm.createWifiLock(lockMode, "LanRetroNetplayLowLatency");
+                wifiLock.setReferenceCounted(false);
+                wifiLock.acquire();
             }
         } catch (Throwable ignored) {
         }
@@ -186,7 +196,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         splitRatio = prefs.getFloat("split_ratio", 0.50f);
         overlayAlpha = prefs.getFloat("overlay_alpha", 0.78f);
         turboEnabled = prefs.getBoolean("turbo_enabled", false);
-        turboMask = prefs.getInt("turbo_mask", NativeBridge.BIT_B | NativeBridge.BIT_A);
+        turboMask = prefs.getInt("turbo_mask", 0);
         turboAutoPlatform = prefs.getBoolean("turbo_auto_platform", true);
         turboCustomMs = prefs.getInt("turbo_custom_ms", 100);
     }
@@ -343,6 +353,12 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         try {
             if (multicastLock != null && multicastLock.isHeld()) {
                 multicastLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
             }
         } catch (Throwable ignored) {
         }
@@ -625,7 +641,11 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 boolean resyncing = obj.optBoolean("resyncing", false);
                 gameView.updateMetadata(hud, ar);
                 gameView.setResyncing(resyncing);
-                applyControlPrefsToView();
+                String cid = obj.optString("core_id", "");
+                if (!cid.equals(lastPlayingCoreId)) {
+                    lastPlayingCoreId = cid;
+                    gameView.setTurboConfig(turboEnabled, turboMask, effectiveTurboMs());
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -2091,15 +2111,59 @@ public class MainActivity extends Activity implements GameView.HostCallback {
 
     @Override
     public void onToggleTurboQuick() {
-        turboEnabled = !turboEnabled;
-        if (turboEnabled && turboMask == 0) {
-            turboMask = NativeBridge.BIT_B | NativeBridge.BIT_A;
-        }
-        savePrefs();
-        applyControlPrefsToView();
-        Toast.makeText(this,
-                turboEnabled ? ("⚡ 连发已开启: " + describeTurboSummary()) : "连发已关闭",
-                Toast.LENGTH_SHORT).show();
+        // Quick single-tap turbo picker right in-game so user can pick A / B / C / D / combo / off
+        final int BIT_A_GAME = NativeBridge.BIT_B; // Arcade A
+        final int BIT_B_GAME = NativeBridge.BIT_A; // Arcade B
+        final int BIT_C_GAME = NativeBridge.BIT_Y; // Arcade C
+        final int BIT_D_GAME = NativeBridge.BIT_X; // Arcade D
+        final int BIT_ALL4   = BIT_A_GAME | BIT_B_GAME | BIT_C_GAME | BIT_D_GAME;
+
+        String[] labels = {
+                (!turboEnabled || turboMask == 0 ? "✓ " : "   ") + "⏹ 关闭连发",
+                (turboEnabled && turboMask == BIT_A_GAME ? "✓ " : "   ") + "⚡ 仅 A 键连发",
+                (turboEnabled && turboMask == BIT_B_GAME ? "✓ " : "   ") + "⚡ 仅 B 键连发",
+                (turboEnabled && turboMask == BIT_C_GAME ? "✓ " : "   ") + "⚡ 仅 C 键连发",
+                (turboEnabled && turboMask == BIT_D_GAME ? "✓ " : "   ") + "⚡ 仅 D 键连发",
+                (turboEnabled && turboMask == (BIT_A_GAME | BIT_B_GAME) ? "✓ " : "   ") + "⚡ A + B 键连发",
+                (turboEnabled && turboMask == BIT_ALL4 ? "✓ " : "   ") + "⚡ A + B + C + D 全部连发",
+                "   ⚙ 自定义多键组合与连发频率..."
+        };
+
+        new AlertDialog.Builder(this)
+                .setTitle("⚡ 快捷连发选择 (" + describeTurboSummary() + ")")
+                .setItems(labels, (d, which) -> {
+                    if (which == 0) {
+                        turboEnabled = false;
+                    } else if (which == 1) {
+                        turboEnabled = true;
+                        turboMask = BIT_A_GAME;
+                    } else if (which == 2) {
+                        turboEnabled = true;
+                        turboMask = BIT_B_GAME;
+                    } else if (which == 3) {
+                        turboEnabled = true;
+                        turboMask = BIT_C_GAME;
+                    } else if (which == 4) {
+                        turboEnabled = true;
+                        turboMask = BIT_D_GAME;
+                    } else if (which == 5) {
+                        turboEnabled = true;
+                        turboMask = BIT_A_GAME | BIT_B_GAME;
+                    } else if (which == 6) {
+                        turboEnabled = true;
+                        turboMask = BIT_ALL4;
+                    } else if (which == 7) {
+                        showTurboSettingsDialog();
+                        return;
+                    }
+                    savePrefs();
+                    applyControlPrefsToView();
+                    Toast.makeText(this,
+                            turboEnabled ? ("⚡ 连发已设置: " + describeTurboSummary()) : "连发已关闭",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     @Override
@@ -2336,10 +2400,32 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             box.addView(cb);
         }
 
-        // Quick select buttons
+        // Quick single-key presets row: 仅 A | 仅 B | 仅 C | 仅 D
+        LinearLayout singleRow = new LinearLayout(this);
+        singleRow.setOrientation(LinearLayout.HORIZONTAL);
+        singleRow.setPadding(0, dp(4), 0, dp(6));
+        int[] singleBits = {NativeBridge.BIT_B, NativeBridge.BIT_A, NativeBridge.BIT_Y, NativeBridge.BIT_X};
+        String[] singleLabels = {"仅 A", "仅 B", "仅 C", "仅 D"};
+        for (int i = 0; i < singleBits.length; i++) {
+            final int sb = singleBits[i];
+            Button btnS = makeBtn(singleLabels[i], 0xFF2B3048);
+            btnS.setTextSize(12f);
+            btnS.setOnClickListener(v -> {
+                tempMask[0] = sb;
+                tempEnabled[0] = true;
+                cbMaster.setChecked(true);
+                for (int k = 0; k < bits.length; k++) keyCbs[k].setChecked((tempMask[0] & bits[k]) != 0);
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+            if (i < singleBits.length - 1) slp.rightMargin = dp(5);
+            singleRow.addView(btnS, slp);
+        }
+        box.addView(singleRow);
+
+        // Quick combo select buttons
         LinearLayout qRow = new LinearLayout(this);
         qRow.setOrientation(LinearLayout.HORIZONTAL);
-        qRow.setPadding(0, dp(4), 0, dp(10));
+        qRow.setPadding(0, 0, 0, dp(10));
         Button bAll4 = makeBtn("全选 A~D", 0xFF2B3048);
         bAll4.setTextSize(12f);
         bAll4.setOnClickListener(v -> {
@@ -2356,10 +2442,12 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             cbMaster.setChecked(true);
             for (int i = 0; i < bits.length; i++) keyCbs[i].setChecked((tempMask[0] & bits[i]) != 0);
         });
-        Button bClr = makeBtn("全清", 0xFF3E2438);
+        Button bClr = makeBtn("全清/关", 0xFF3E2438);
         bClr.setTextSize(12f);
         bClr.setOnClickListener(v -> {
             tempMask[0] = 0;
+            tempEnabled[0] = false;
+            cbMaster.setChecked(false);
             for (CheckBox c : keyCbs) c.setChecked(false);
         });
         LinearLayout.LayoutParams qLp1 = new LinearLayout.LayoutParams(0, dp(36), 1f);
