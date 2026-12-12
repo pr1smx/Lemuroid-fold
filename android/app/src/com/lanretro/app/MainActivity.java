@@ -377,7 +377,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                     ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
                     : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
         } else {
-            return (rot == Surface.ROTATION_180 || rot == Surface.ROTATION_270)
+            // Portrait-natural phone: ROTATION_0 = PORTRAIT, ROTATION_180 = REVERSE_PORTRAIT
+            // Landscape-natural foldable (e.g. OPPO Find N 1920x1792): ROTATION_270 = PORTRAIT, ROTATION_90 = REVERSE_PORTRAIT!
+            return (rot == Surface.ROTATION_180 || rot == Surface.ROTATION_90)
                     ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
                     : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
         }
