@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -50,10 +51,15 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -66,7 +72,12 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private static final int REQ_BIND_ROM_FOLDER    = 1005;
     private static final int REQ_ALL_FILES_PERM     = 1006;
     private static final String PREFS_NAME = "lanretro_prefs";
+    private static final String GITHUB_REPO = "pr1smx/Lemuroid-fold";
+    private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
+    private static final String GITHUB_RELEASES_WEB = "https://github.com/" + GITHUB_REPO + "/releases";
     private boolean pendingBindAfterPerm = false;
+    private File pendingInstallApk = null;
+    private String updateStatusSummary = "点击检查 GitHub Release 最新版本";
 
     // Color palette (Cyberpunk dark arcade)
     private static final int BG_MAIN     = 0xFF0F111A;
@@ -204,6 +215,13 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         if ("playing".equals(currentMode)) {
             applyImmersiveFullscreen(true);
             applyControlPrefsToView();
+        }
+        if (pendingInstallApk != null && pendingInstallApk.exists()) {
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                File apk = pendingInstallApk;
+                pendingInstallApk = null;
+                launchApkInstaller(apk);
+            }
         }
     }
 
@@ -557,10 +575,11 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView tvAppTitle = new TextView(this);
-        tvAppTitle.setText("🕹 LanRetro 局域网联机");
+        tvAppTitle.setText("🕹 LanRetro  v" + getAppVersionName());
         tvAppTitle.setTextColor(TEXT_MAIN);
         tvAppTitle.setTextSize(20f);
         tvAppTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tvAppTitle.setOnClickListener(v -> showAboutDialog());
         tvHeaderIp = new TextView(this);
         tvHeaderIp.setText("本机 IP: 获取中...");
         tvHeaderIp.setTextColor(ACCENT_CYAN);
@@ -1660,6 +1679,388 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         tCoreList.setPadding(0, dp(6), 0, 0);
         coreCard.addView(tCoreList);
         contentHost.addView(coreCard);
+
+        // 7. About & GitHub Release Update card
+        LinearLayout aboutCard = makeCard();
+        TextView tAbout = new TextView(this);
+        tAbout.setText("ℹ 关于 LanRetro  (v" + getAppVersionName() + ")");
+        tAbout.setTextColor(TEXT_MAIN);
+        tAbout.setTextSize(15f);
+        tAbout.setTypeface(Typeface.DEFAULT_BOLD);
+        aboutCard.addView(tAbout);
+
+        TextView tAboutSub = new TextView(this);
+        tAboutSub.setText("当前版本: v" + getAppVersionName() + " (Build " + getAppVersionCode() + ")"
+                + "\n开源仓库: github.com/" + GITHUB_REPO
+                + "\n状态: " + updateStatusSummary);
+        tAboutSub.setTextColor(TEXT_SUB);
+        tAboutSub.setTextSize(12.5f);
+        tAboutSub.setPadding(0, dp(6), 0, dp(10));
+        aboutCard.addView(tAboutSub);
+
+        LinearLayout aboutRow = new LinearLayout(this);
+        aboutRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button btnCheckUpd = makeBtn("🔄 检查 GitHub 更新", ACCENT_CYAN);
+        btnCheckUpd.setTextColor(0xFF071318);
+        btnCheckUpd.setOnClickListener(v -> checkGithubReleaseUpdate());
+        LinearLayout.LayoutParams lpUpd = new LinearLayout.LayoutParams(0, dp(42), 1.2f);
+        lpUpd.rightMargin = dp(8);
+        aboutRow.addView(btnCheckUpd, lpUpd);
+
+        Button btnOpenRel = makeBtn("🌐 发布页", 0xFF2B3048);
+        btnOpenRel.setOnClickListener(v -> openUrlInBrowser(GITHUB_RELEASES_WEB));
+        aboutRow.addView(btnOpenRel, new LinearLayout.LayoutParams(0, dp(42), 0.8f));
+
+        aboutCard.addView(aboutRow);
+        contentHost.addView(aboutCard);
+    }
+
+    private String getAppVersionName() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) {
+                return pi.versionName;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "0.2.3";
+    }
+
+    @SuppressWarnings("deprecation")
+    private long getAppVersionCode() {
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pi != null) {
+                return Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 23;
+    }
+
+    private void showAboutDialog() {
+        String ver = getAppVersionName();
+        long code = getAppVersionCode();
+        String msg = "LanRetro 局域网联机复古掌机\n\n"
+                + "• 当前版本：v" + ver + " (Build " + code + ")\n"
+                + "• 架构：Android arm64-v8a（内置 19 个 Libretro 核心）\n"
+                + "• 联机协议：LAN 自动发现 + 零拷贝自动同步 ROM + 回滚同步\n"
+                + "• 开源地址：https://github.com/" + GITHUB_REPO + "\n\n"
+                + "可点击下方按钮直接从 GitHub Release 检查并下载安装最新 APK。";
+        new AlertDialog.Builder(this)
+                .setTitle("ℹ 关于 LanRetro")
+                .setMessage(msg)
+                .setPositiveButton("🔄 检查 GitHub 更新", (d, w) -> checkGithubReleaseUpdate())
+                .setNeutralButton("🌐 打开发布页", (d, w) -> openUrlInBrowser(GITHUB_RELEASES_WEB))
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void openUrlInBrowser(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            startActivity(i);
+        } catch (Throwable e) {
+            Toast.makeText(this, "无法打开浏览器: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** Compare semantic version strings like "v0.2.3" vs "0.2.2". Returns >0 if a > b. */
+    private static int compareSemver(String a, String b) {
+        String ca = a == null ? "" : a.trim().replaceFirst("^[vV]", "");
+        String cb = b == null ? "" : b.trim().replaceFirst("^[vV]", "");
+        // Strip any pre-release suffix like "-beta"
+        int da = ca.indexOf('-');
+        if (da >= 0) ca = ca.substring(0, da);
+        int db = cb.indexOf('-');
+        if (db >= 0) cb = cb.substring(0, db);
+        String[] pa = ca.split("\\.");
+        String[] pb = cb.split("\\.");
+        int n = Math.max(pa.length, pb.length);
+        for (int i = 0; i < n; i++) {
+            int va = 0, vb = 0;
+            try { if (i < pa.length && !pa[i].isEmpty()) va = Integer.parseInt(pa[i]); } catch (NumberFormatException ignored) {}
+            try { if (i < pb.length && !pb[i].isEmpty()) vb = Integer.parseInt(pb[i]); } catch (NumberFormatException ignored) {}
+            if (va != vb) return Integer.compare(va, vb);
+        }
+        return 0;
+    }
+
+    private void checkGithubReleaseUpdate() {
+        AlertDialog checkingDlg = new AlertDialog.Builder(this)
+                .setTitle("🔄 检查更新")
+                .setMessage("正在连接 GitHub Release 查询最新版本...")
+                .setCancelable(true)
+                .show();
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(GITHUB_RELEASES_API);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(15000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("Accept", "application/vnd.github+json");
+                conn.setRequestProperty("User-Agent", "LanRetro-Android/" + getAppVersionName());
+
+                int code = conn.getResponseCode();
+                InputStream stream = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (stream != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line).append('\n');
+                    }
+                }
+                if (code < 200 || code >= 300) {
+                    throw new Exception("HTTP " + code);
+                }
+
+                JSONObject rel = new JSONObject(sb.toString());
+                String tag = rel.optString("tag_name", "").trim();
+                String relName = rel.optString("name", tag);
+                String body = rel.optString("body", "").trim();
+                String htmlUrl = rel.optString("html_url", GITHUB_RELEASES_WEB);
+
+                String apkUrl = "";
+                String apkName = "lanretro-android-arm64.apk";
+                long apkSize = 0;
+                JSONArray assets = rel.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.optJSONObject(i);
+                        if (a == null) continue;
+                        String n = a.optString("name", "");
+                        if (n.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+                            apkName = n;
+                            apkUrl = a.optString("browser_download_url", "");
+                            apkSize = a.optLong("size", 0);
+                            break;
+                        }
+                    }
+                }
+
+                String curVer = getAppVersionName();
+                boolean hasUpdate = !tag.isEmpty() && compareSemver(tag, curVer) > 0;
+                final String fTag = tag;
+                final String fRelName = relName;
+                final String fBody = body;
+                final String fHtmlUrl = htmlUrl;
+                final String fApkUrl = apkUrl;
+                final String fApkName = apkName;
+                final long fApkSize = apkSize;
+
+                uiHandler.post(() -> {
+                    if (checkingDlg.isShowing()) checkingDlg.dismiss();
+                    updateStatusSummary = hasUpdate
+                            ? "发现新版本 " + fTag + "（当前 v" + curVer + "）"
+                            : "当前 v" + curVer + " 已是最新（线上 " + (fTag.isEmpty() ? "-" : fTag) + "）";
+                    lastLobbySignature = "";
+                    if (!"playing".equals(currentMode)) renderLobbyContent();
+
+                    String sizeStr = fApkSize > 0
+                            ? String.format(Locale.US, "%.2f MB", fApkSize / (1024.0 * 1024.0))
+                            : "未知大小";
+                    String previewNotes = fBody.length() > 600 ? fBody.substring(0, 600) + "\n..." : fBody;
+                    String msg = (hasUpdate ? "🎉 发现新版本：" + fTag : "✅ 当前已是最新版本")
+                            + "\n当前版本：v" + curVer
+                            + "\n线上最新：" + (fTag.isEmpty() ? fRelName : fTag)
+                            + "\nAPK 大小：" + sizeStr
+                            + (previewNotes.isEmpty() ? "" : "\n\n更新说明：\n" + previewNotes);
+
+                    AlertDialog.Builder b = new AlertDialog.Builder(this)
+                            .setTitle(hasUpdate ? "⬆ 发现新版本 " + fTag : "✅ 已是最新版本")
+                            .setMessage(msg)
+                            .setNeutralButton("🌐 浏览器打开", (d, w) -> openUrlInBrowser(fHtmlUrl))
+                            .setNegativeButton("关闭", null);
+                    if (!fApkUrl.isEmpty()) {
+                        b.setPositiveButton(hasUpdate ? "⬇ 立即下载并安装" : "⬇ 重新下载安装",
+                                (d, w) -> downloadAndInstallApk(fApkUrl, fApkName, fTag, fApkSize));
+                    }
+                    b.show();
+                });
+            } catch (Throwable e) {
+                final String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                uiHandler.post(() -> {
+                    if (checkingDlg.isShowing()) checkingDlg.dismiss();
+                    updateStatusSummary = "检查失败（" + err + "）";
+                    lastLobbySignature = "";
+                    if (!"playing".equals(currentMode)) renderLobbyContent();
+                    new AlertDialog.Builder(this)
+                            .setTitle("⚠ 检查更新失败")
+                            .setMessage("无法访问 GitHub Release（" + err + "）。\n\n如果当前网络无法直连 GitHub，可点下方用浏览器打开或切换网络后重试。")
+                            .setPositiveButton("🌐 浏览器打开", (d, w) -> openUrlInBrowser(GITHUB_RELEASES_WEB))
+                            .setNegativeButton("关闭", null)
+                            .show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "LanRetro-UpdateCheck").start();
+    }
+
+    private void downloadAndInstallApk(String downloadUrl, String assetName, String tag, long expectedSize) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        TextView tvInfo = new TextView(this);
+        tvInfo.setText("正在连接下载 " + assetName + " ...");
+        tvInfo.setTextSize(13f);
+        box.addView(tvInfo);
+
+        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        pb.setProgress(0);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pbLp.topMargin = dp(10);
+        box.addView(pb, pbLp);
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("⬇ 正在下载 " + (tag.isEmpty() ? "更新" : tag))
+                .setView(box)
+                .setCancelable(false)
+                .setNegativeButton("取消下载", (d, w) -> cancelled.set(true))
+                .show();
+
+        new Thread(() -> {
+            File updatesDir = ApkFileProvider.getUpdatesDir(this);
+            String safeTag = tag.replaceAll("[^A-Za-z0-9._-]", "");
+            File outFile = new File(updatesDir, "lanretro-" + (safeTag.isEmpty() ? "update" : safeTag) + ".apk");
+            File tmpFile = new File(updatesDir, outFile.getName() + ".part");
+            HttpURLConnection conn = null;
+            try {
+                // Follow cross-host redirects manually (github.com -> objects.githubusercontent.com)
+                String curUrl = downloadUrl;
+                for (int hop = 0; hop < 8; hop++) {
+                    if (conn != null) conn.disconnect();
+                    conn = (HttpURLConnection) new URL(curUrl).openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent", "LanRetro-Android/" + getAppVersionName());
+                    int rc = conn.getResponseCode();
+                    if (rc == 301 || rc == 302 || rc == 303 || rc == 307 || rc == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        if (loc == null || loc.isEmpty()) throw new Exception("空重定向地址");
+                        curUrl = new URL(new URL(curUrl), loc).toString();
+                        continue;
+                    }
+                    if (rc < 200 || rc >= 300) {
+                        throw new Exception("下载失败 HTTP " + rc);
+                    }
+                    break;
+                }
+
+                long total = conn.getContentLengthLong();
+                if (total <= 0) total = expectedSize;
+                final long fTotal = total;
+
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                    byte[] buf = new byte[32768];
+                    long done = 0;
+                    long lastUiMs = 0;
+                    int read;
+                    while ((read = is.read(buf)) != -1) {
+                        if (cancelled.get()) {
+                            throw new Exception("已取消下载");
+                        }
+                        fos.write(buf, 0, read);
+                        done += read;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUiMs >= 150 || (fTotal > 0 && done >= fTotal)) {
+                            lastUiMs = now;
+                            final long fDone = done;
+                            uiHandler.post(() -> {
+                                if (fTotal > 0) {
+                                    int pct = (int) Math.min(100, (fDone * 100L) / fTotal);
+                                    pb.setIndeterminate(false);
+                                    pb.setProgress(pct);
+                                    tvInfo.setText(String.format(Locale.US, "已下载 %.2f MB / %.2f MB (%d%%)",
+                                            fDone / (1024.0 * 1024.0), fTotal / (1024.0 * 1024.0), pct));
+                                } else {
+                                    pb.setIndeterminate(true);
+                                    tvInfo.setText(String.format(Locale.US, "已下载 %.2f MB ...",
+                                            fDone / (1024.0 * 1024.0)));
+                                }
+                            });
+                        }
+                    }
+                }
+
+                if (tmpFile.length() < 1024 * 1024) {
+                    throw new Exception("下载文件不完整（大小异常）");
+                }
+                if (outFile.exists()) outFile.delete();
+                if (!tmpFile.renameTo(outFile)) {
+                    throw new Exception("保存安装包失败");
+                }
+
+                uiHandler.post(() -> {
+                    if (dlg.isShowing()) dlg.dismiss();
+                    triggerApkInstallWithPermissionCheck(outFile);
+                });
+            } catch (Throwable e) {
+                if (tmpFile.exists()) tmpFile.delete();
+                final boolean wasCancelled = cancelled.get();
+                final String err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                uiHandler.post(() -> {
+                    if (dlg.isShowing()) dlg.dismiss();
+                    if (wasCancelled) {
+                        Toast.makeText(this, "已取消下载", Toast.LENGTH_SHORT).show();
+                    } else {
+                        new AlertDialog.Builder(this)
+                                .setTitle("⚠ 下载失败")
+                                .setMessage("下载 APK 失败：" + err + "\n\n可点下方用浏览器直接下载。")
+                                .setPositiveButton("🌐 浏览器下载", (d, w) -> openUrlInBrowser(downloadUrl))
+                                .setNegativeButton("关闭", null)
+                                .show();
+                    }
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "LanRetro-ApkDownload").start();
+    }
+
+    private void triggerApkInstallWithPermissionCheck(File apkFile) {
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApk = apkFile;
+            new AlertDialog.Builder(this)
+                    .setTitle("需要「安装未知应用」权限")
+                    .setMessage("新版本 APK 已下载完成！请在系统设置中开启「允许来自此来源的应用」，开启后返回即可自动安装。")
+                    .setPositiveButton("去开启权限", (d, w) -> {
+                        try {
+                            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName()));
+                            startActivity(i);
+                        } catch (Throwable e) {
+                            Toast.makeText(this, "无法打开权限页: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    })
+                    .setNegativeButton("取消", (d, w) -> pendingInstallApk = null)
+                    .show();
+            return;
+        }
+        launchApkInstaller(apkFile);
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        try {
+            Uri uri = ApkFileProvider.uriForFile(apkFile);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Throwable e) {
+            Toast.makeText(this, "调起系统安装器失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private boolean hasAllFilesPermission() {
