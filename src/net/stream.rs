@@ -6,12 +6,8 @@ use anyhow::{Result, anyhow};
 const MAX_NATIVE_WIDTH: usize = 640;
 const MAX_NATIVE_HEIGHT: usize = 480;
 /// Periodic keyframe interval (~5 seconds at 60 FPS on reliable TCP).
-/// Avoids unnecessary 140KB keyframe spikes every 1s while keeping fast recovery.
+/// Avoids unnecessary keyframe spikes every 1s while keeping fast recovery.
 const KEYFRAME_INTERVAL: u32 = 300;
-/// If a single delta frame's LZ4 payload exceeds this cap (e.g. full-screen boss flash / explosion),
-/// apply temporary 2x2 block quantization to keep Wi-Fi burst latency < 15ms; the next calm
-/// frame's XOR delta restores 100% native pixel sharpness automatically!
-const BURST_CAP_BYTES: usize = 38 * 1024;
 /// Hard safety cap on decoded frame dimensions to prevent OOM on malformed packets.
 const MAX_STREAM_PIXELS: usize = 1280 * 720;
 
@@ -493,35 +489,6 @@ fn find_best_motion_shift(
     }
 }
 
-    /// Applies in-place 2x2 block quantization (4-bit R/G/B) to `cur_rgb565` ONLY on extreme
-    /// full-screen flash/explosion burst frames (>36KB), slashing LZ4 size by 4-5x while keeping
-    /// the exact same resolution so the next calm frame restores full pixel sharpness automatically.
-    fn apply_burst_quantize_2x2(buf: &mut [u16], w: usize, h: usize) {
-        let mut y = 0usize;
-        while y < h {
-            let row0 = y * w;
-            let has_row1 = y + 1 < h;
-            let row1 = (y + 1) * w;
-            let mut x = 0usize;
-            while x < w {
-                // Quantize top-left pixel to RGB444-aligned RGB565 (12-bit color)
-                let q = buf[row0 + x] & 0xF79E;
-                buf[row0 + x] = q;
-                if x + 1 < w {
-                    buf[row0 + x + 1] = q;
-                }
-                if has_row1 {
-                    buf[row1 + x] = q;
-                    if x + 1 < w {
-                        buf[row1 + x + 1] = q;
-                    }
-                }
-                x += 2;
-            }
-            y += 2;
-        }
-    }
-
     fn build_delta_bytes(&mut self, w: usize, h: usize, dx: i8, dy: i8) {
         self.raw_bytes.clear();
         self.raw_bytes.reserve(w * h * 2);
@@ -581,46 +548,11 @@ fn find_best_motion_shift(
         } else {
             let (dx, dy) = Self::find_best_motion_shift(&self.prev_rgb565, &self.cur_rgb565, w, h);
             self.build_delta_bytes(w, h, dx, dy);
-            let mut comp = lz4_compress(&self.raw_bytes);
-            let mut final_is_kf = false;
-            let mut used_dx = dx;
-            let mut used_dy = dy;
-
-            if comp.len() > BURST_CAP_BYTES {
-                // Full-screen flash/explosion exceeded Wi-Fi burst budget: temporarily 2x2-quantize
-                // and emit as an ultra-compact keyframe (replaces 150KB noisy delta with ~25KB!),
-                // keeping prev_rgb565 100% exact so the next calm frame restores razor-sharp pixels!
-                Self::apply_burst_quantize_2x2(&mut self.cur_rgb565, w, h);
-                self.raw_bytes.clear();
-                for &c in &self.cur_rgb565 {
-                    self.raw_bytes.extend_from_slice(&c.to_le_bytes());
-                }
-                let q_kf = lz4_compress(&self.raw_bytes);
-                if q_kf.len() < comp.len() {
-                    comp = q_kf;
-                    final_is_kf = true;
-                    used_dx = 0;
-                    used_dy = 0;
-                }
-            }
-
-            if final_is_kf {
-                self.frames_since_keyframe = 0;
-                std::mem::swap(&mut self.prev_rgb565, &mut self.cur_rgb565);
-                self.prev_w = out_w;
-                self.prev_h = out_h;
-                return EncodedVideo {
-                    width: out_w,
-                    height: out_h,
-                    is_keyframe: true,
-                    data_lz4: comp,
-                };
-            }
-
+            let comp = lz4_compress(&self.raw_bytes);
             self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
             let mut out = Vec::with_capacity(comp.len() + 2);
-            out.push(used_dx as u8);
-            out.push(used_dy as u8);
+            out.push(dx as u8);
+            out.push(dy as u8);
             out.extend_from_slice(&comp);
             out
         };
@@ -971,36 +903,42 @@ mod tests {
     }
 
     #[test]
-    fn fullscreen_boss_explosion_caps_burst_bandwidth() {
+    fn large_12px_boss_shake_stays_pixel_sharp_and_compact() {
         let mut enc = StreamEncoder::new();
         let mut dec = StreamDecoder::new();
         let w = 448usize;
         let h = 224usize;
-        let calm = vec![0xFF10_2030u32 as i32; w * h];
-        let f1 = enc.encode_argb(w, h, &calm, true).unwrap();
-
-        // Worst-case full-screen boss magic explosion (bright shifting gradients across 100% of screen)
-        let mut boom = vec![0i32; w * h];
+        let mut frame1 = vec![0i32; w * h];
         for y in 0..h {
             for x in 0..w {
-                let r = (((x * 17) ^ (y * 23)) & 0xFF) as u32;
-                let g = (((x * 31) + (y * 13)) & 0xFF) as u32;
-                let b = (((x * 7) ^ (y * 41)) & 0xFF) as u32;
-                boom[y * w + x] = (0xFF00_0000u32 | (r << 16) | (g << 8) | b) as i32;
+                let r = ((x * 7 + y * 13) & 0xF8) as u32;
+                let g = ((x * 11 ^ y * 5) & 0xFC) as u32;
+                let b = ((x * 3 + y * 19) & 0xF8) as u32;
+                frame1[y * w + x] = (0xFF00_0000u32 | (r << 16) | (g << 8) | b) as i32;
             }
         }
-        let f2 = enc.encode_argb(w, h, &boom, false).unwrap();
-        assert!(
-            f2.data_lz4.len() < 75_000,
-            "Adaptive 2x2 quantization should sharply cut explosion burst size, got {} bytes",
-            f2.data_lz4.len()
-        );
+        let kf = enc.encode_argb(w, h, &frame1, true).unwrap();
+
+        // Large 12px vertical boss ground-slam shake
+        let mut frame2 = vec![0xFF00_0000u32 as i32; w * h];
+        for y in 12..h {
+            for x in 0..w {
+                frame2[y * w + x] = frame1[(y - 12) * w + x];
+            }
+        }
+        let delta = enc.encode_argb(w, h, &frame2, false).unwrap();
+        assert!(!delta.is_keyframe);
+        assert_eq!(delta.data_lz4[1] as i8, 12);
+        assert!(delta.data_lz4.len() < 20_000);
+
         let mut out = Vec::new();
-        assert!(dec.decode_to_argb(f1.width, f1.height, f1.is_keyframe, &f1.data_lz4, &mut out).unwrap());
-        assert!(dec.decode_to_argb(f2.width, f2.height, f2.is_keyframe, &f2.data_lz4, &mut out).unwrap());
-        // Next calm frame restores exact sharp pixels cleanly!
-        let f3 = enc.encode_argb(w, h, &calm, false).unwrap();
-        assert!(dec.decode_to_argb(f3.width, f3.height, f3.is_keyframe, &f3.data_lz4, &mut out).unwrap());
-        assert_eq!(argb_to_rgb565(out[50 * w + 50]), argb_to_rgb565(calm[50 * w + 50]));
+        assert!(dec.decode_to_argb(kf.width, kf.height, kf.is_keyframe, &kf.data_lz4, &mut out).unwrap());
+        assert!(dec.decode_to_argb(delta.width, delta.height, delta.is_keyframe, &delta.data_lz4, &mut out).unwrap());
+        // Verify 100% pixel-exact native sharpness (zero 2x2 blockiness!)
+        for y in 12..h {
+            for x in 0..w {
+                assert_eq!(argb_to_rgb565(out[y * w + x]), argb_to_rgb565(frame2[y * w + x]));
+            }
+        }
     }
 }
