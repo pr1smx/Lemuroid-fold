@@ -3060,8 +3060,14 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     public void onOpenMenu() {
         boolean isClient = lastStatus.optBoolean("is_client", false);
         String gameTitle = lastStatus.optString("game_title", "游戏中");
+        String hudShort = lastStatus.optString("hud_short", "");
+        String hudDetail = lastStatus.optString("hud_detail", lastStatus.optString("hud_text", ""));
+        int rFps = (gameView != null) ? gameView.getRenderFps() : 0;
+        int hz = (gameView != null) ? gameView.getDisplayRefreshHz() : 60;
+        String liveSummary = (hudShort.isEmpty() ? "" : (hudShort + " · ")) + rFps + " FPS";
 
         java.util.List<String> items = new java.util.ArrayList<>();
+        items.add("📊 联机状态与帧率 (" + liveSummary + ")");
         items.add(lockOrientation
                 ? "🔒 方向已锁定：" + orientationName(lockedOrientationValue) + "（点击解锁）"
                 : "🔓 锁定当前屏幕方向（" + orientationName(captureCurrentScreenOrientation()) + "）");
@@ -3080,7 +3086,15 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 .setTitle("菜单 — " + gameTitle)
                 .setItems(items.toArray(new String[0]), (d, which) -> {
                     String chosen = items.get(which);
-                    if (chosen.startsWith("🔒") || chosen.startsWith("🔓")) {
+                    if (chosen.startsWith("📊")) {
+                        String fullInfo = (hudDetail.isEmpty() ? liveSummary : hudDetail)
+                                + "\n真实渲染: " + rFps + " FPS  (" + hz + "Hz 屏)";
+                        new AlertDialog.Builder(this)
+                                .setTitle("📊 联机状态与帧率")
+                                .setMessage(fullInfo)
+                                .setPositiveButton("确定", null)
+                                .show();
+                    } else if (chosen.startsWith("🔒") || chosen.startsWith("🔓")) {
                         setOrientationLockEnabled(!lockOrientation);
                     } else if (chosen.startsWith("📐")) {
                         showLayoutSettingsDialog();

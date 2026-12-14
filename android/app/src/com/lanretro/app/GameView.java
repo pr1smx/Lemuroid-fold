@@ -464,6 +464,14 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         return resolvedSplitDeck;
     }
 
+    public int getRenderFps() {
+        return renderFps;
+    }
+
+    public int getDisplayRefreshHz() {
+        return Math.round(queryDisplayRefreshHz());
+    }
+
     public void startLoop() {
         if (running) return;
         running = true;
@@ -854,6 +862,11 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     private void drawCornerHud(Canvas c, int cw, int ch) {
+        // On slab landscape screens, keep the playfield 100% uncluttered (telemetry lives inside ☰ menu)
+        if (!resolvedSplitDeck) {
+            hudHitRect.setEmpty();
+            return;
+        }
         String shortLabel = hudShortText;
         String detail = hudDetailText;
         if ((shortLabel == null || shortLabel.isEmpty()) && (detail == null || detail.isEmpty())) {
