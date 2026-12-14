@@ -4,7 +4,7 @@ use crate::net::discovery;
 use crate::net::protocol::*;
 use crate::net::rom_sync::HostedFileEntry;
 use anyhow::Result;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -662,6 +662,10 @@ pub fn start_host(
                     accept_res = tcp_listener.accept() => {
                         if let Ok((stream, peer_addr)) = accept_res {
                             let _ = stream.set_nodelay(true);
+                            // Keep kernel TCP send buffer compact (~64KB) so Wi-Fi bursts never
+                            // accumulate 400-500ms of stale video frames inside the OS socket buffer!
+                            let sock_ref = SockRef::from(&stream);
+                            let _ = sock_ref.set_send_buffer_size(64 * 1024);
                             let sh = Arc::clone(&shared_main);
                             let bc = Arc::clone(&beacon_main);
                             let sl = shared_slot_for_tcp.clone();

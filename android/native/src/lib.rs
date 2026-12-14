@@ -84,12 +84,11 @@ impl StreamEncodeWorker {
                                 guard = cvar.wait(guard).unwrap();
                                 continue;
                             }
-                            // Smooth backpressure: if client TCP socket already has >=2 unsent frames,
-                            // hold off encoding the next delta for a few ms (latest frame + audio merges in
-                            // mailbox!) so prev_rgb565 stays 100% synced and ZERO keyframe storms occur!
-                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 2 {
+                            // Smooth backpressure: keep at most 1 unsent frame queued ahead of the TCP
+                            // writer so Wi-Fi bursts never pile up 500ms of stale frames!
+                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 1 {
                                 let (g, _) = cvar
-                                    .wait_timeout(guard, Duration::from_millis(6))
+                                    .wait_timeout(guard, Duration::from_millis(5))
                                     .unwrap();
                                 guard = g;
                                 continue;

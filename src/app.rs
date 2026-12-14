@@ -75,9 +75,9 @@ impl DesktopStreamEncodeWorker {
                                 guard = cvar.wait(guard).unwrap();
                                 continue;
                             }
-                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 2 {
+                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 1 {
                                 let (g, _) = cvar
-                                    .wait_timeout(guard, Duration::from_millis(6))
+                                    .wait_timeout(guard, Duration::from_millis(5))
                                     .unwrap();
                                 guard = g;
                                 continue;
