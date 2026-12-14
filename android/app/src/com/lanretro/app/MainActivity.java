@@ -1464,13 +1464,15 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         final int[] chosenMode = { isRollback ? 1 : 0 };
 
         android.widget.RadioGroup rg = new android.widget.RadioGroup(this);
+        rg.setOrientation(android.widget.RadioGroup.HORIZONTAL);
         android.widget.RadioButton rbStream = new android.widget.RadioButton(this);
-        rbStream.setText("⚡ 极速串流（默认推荐 · 类 RustDesk，零卡顿零不同步，分机免下 ROM 秒进）");
-        rbStream.setTextSize(12.5f);
+        rbStream.setText("⚡ 极速串流");
+        rbStream.setTextSize(14f);
+        rbStream.setPadding(0, 0, dp(16), 0);
         rbStream.setId(1001);
         android.widget.RadioButton rbRollback = new android.widget.RadioButton(this);
-        rbRollback.setText("🔄 回滚同步（传统双端模拟 · 极低带宽，分机自动同步 ROM）");
-        rbRollback.setTextSize(12.5f);
+        rbRollback.setText("🔄 回滚同步");
+        rbRollback.setTextSize(14f);
         rbRollback.setId(1002);
         rg.addView(rbStream);
         rg.addView(rbRollback);
@@ -1480,7 +1482,6 @@ public class MainActivity extends Activity implements GameView.HostCallback {
 
         new AlertDialog.Builder(this)
                 .setTitle("开房联机: " + title)
-                .setMessage("开房后，同 Wi-Fi 的电脑、Mac、其他手机都能自动发现并一键加入！")
                 .setView(box)
                 .setPositiveButton("🚀 立即开房", (d, w) -> {
                     NativeBridge.nativeSetNetplayMode(chosenMode[0]);
