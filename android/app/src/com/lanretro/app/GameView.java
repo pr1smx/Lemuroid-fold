@@ -322,51 +322,80 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         splitY = h;
         deckBarBottomY = h;
         float unit = Math.min(w, h);
-        float marginX = Math.max(w * 0.045f, 36f);
-        float marginBottom = Math.max(h * 0.07f, 24f);
+        float targetAspect = (aspectRatio > 0.3f && aspectRatio < 4.0f) ? aspectRatio : (4f / 3f);
+        float videoW = Math.min((float) w, (float) h * targetAspect);
+        float pillarW = Math.max(0f, (w - videoW) * 0.5f);
 
-        // Left virtual joystick
-        stickRadius = Math.max(unit * 0.175f, 88f);
-        stickBaseX = marginX + stickRadius * 1.15f;
-        stickBaseY = h - marginBottom - stickRadius * 1.05f;
+        float edgePad = Math.max(w * 0.016f, 22f);
+        float marginX = Math.max(w * 0.030f, 28f);
+        float marginBottom = Math.max(h * 0.065f, 24f);
+
+        // Left virtual joystick (tucked comfortably toward the left black margin)
+        stickRadius = Math.max(unit * 0.172f, 86f);
+        stickBaseX = marginX + stickRadius * 1.12f;
+        stickBaseY = h - marginBottom - stickRadius * 1.04f;
         stickTouchZoneMaxX = w * 0.48f;
-        stickTouchZoneMinY = h * 0.22f;
+        stickTouchZoneMinY = h * 0.24f;
         if (stickPointerId == -1) {
             stickKnobX = stickBaseX;
             stickKnobY = stickBaseY;
         }
 
-        // Right 4-button arcade diamond (clean separation between A/B/C/D)
-        float btnR = Math.max(unit * 0.082f, 40f);
-        float clusterRight = w - marginX - btnR * 1.15f;
-        float clusterBottom = h - marginBottom - btnR * 1.1f;
-        float dx = btnR * 2.42f;
-        float dy = btnR * 2.42f;
+        // Right 4-button arcade diamond (tucked comfortably toward the right black margin)
+        float btnR = Math.max(unit * 0.080f, 40f);
+        float clusterRight = w - marginX - btnR * 1.10f;
+        float clusterBottom = h - marginBottom - btnR * 1.08f;
+        float dx = btnR * 2.40f;
+        float dy = btnR * 2.40f;
 
         setCircle(buttons.get(0), clusterRight - dx, clusterBottom + btnR * 0.14f, btnR);
         setCircle(buttons.get(1), clusterRight, clusterBottom - btnR * 0.34f, btnR);
         setCircle(buttons.get(2), clusterRight - dx * 0.90f, clusterBottom - dy + btnR * 0.14f, btnR);
         setCircle(buttons.get(3), clusterRight + btnR * 0.06f, clusterBottom - dy - btnR * 0.34f, btnR);
 
-        // Shoulder E/L & F/R
-        float shW = btnR * 2.0f;
-        float shH = btnR * 0.85f;
-        float shY = h * 0.22f;
-        buttons.get(4).rect.set(marginX, shY, marginX + shW, shY + shH);
-        buttons.get(5).rect.set(w - marginX - shW, shY, w - marginX, shY + shH);
+        // Top & shoulder pills: pack strictly inside the left/right black pillars whenever available
+        // so NOTHING overlaps the top of the game screen (HP bars, timer, PUSH START)!
+        float topY = Math.max(h * 0.024f, 14f);
+        float gap = Math.max(unit * 0.012f, 10f);
+        float pillH = Math.max(Math.min(unit * 0.068f, 74f), 42f);
+        float row2Y = topY + pillH + gap;
+        float usableSideW = pillarW - edgePad - 10f;
 
-        // Top HUD pills: Coin, Start (left) & Turbo, Layout, Menu (right)
-        float topY = Math.max(h * 0.028f, 14f);
-        float pillW = Math.max(unit * 0.145f, 88f);
-        float pillH = Math.max(unit * 0.082f, 44f);
-        float gap = 12f;
+        if (usableSideW >= 220f) {
+            // Wide side pillars (e.g. 4:3 arcade/FC/SFC/PS1 on 19:9~21:9 slab phones):
+            // 2-column compact grid completely inside each black pillar — ZERO video overlap!
+            float maxCellW = Math.min(unit * 0.145f, (usableSideW - gap) * 0.5f);
+            float cellW = Math.max(76f, maxCellW);
 
-        buttons.get(6).rect.set(marginX, topY, marginX + pillW, topY + pillH);
-        buttons.get(7).rect.set(marginX + pillW + gap, topY, marginX + pillW * 2 + gap, topY + pillH);
+            // Left pillar: Row 1 = [投币] [开始], Row 2 = [E / L] (HUD pill sits right below E/L)
+            buttons.get(6).rect.set(edgePad, topY, edgePad + cellW, topY + pillH);
+            buttons.get(7).rect.set(edgePad + cellW + gap, topY, edgePad + cellW * 2f + gap, topY + pillH);
+            buttons.get(4).rect.set(edgePad, row2Y, edgePad + cellW * 1.25f, row2Y + pillH);
 
-        buttons.get(10).rect.set(w - marginX - pillW, topY, w - marginX, topY + pillH);
-        buttons.get(9).rect.set(w - marginX - pillW * 2 - gap, topY, w - marginX - pillW - gap, topY + pillH);
-        buttons.get(8).rect.set(w - marginX - pillW * 3 - gap * 2, topY, w - marginX - pillW * 2 - gap * 2, topY + pillH);
+            // Right pillar: Row 1 = [📐布局] [☰菜单], Row 2 = [⚡连发] [F / R]
+            float rEdge = w - edgePad;
+            buttons.get(10).rect.set(rEdge - cellW, topY, rEdge, topY + pillH);
+            buttons.get(9).rect.set(rEdge - cellW * 2f - gap, topY, rEdge - cellW - gap, topY + pillH);
+            buttons.get(5).rect.set(rEdge - cellW, row2Y, rEdge, row2Y + pillH);
+            buttons.get(8).rect.set(rEdge - cellW * 2f - gap, row2Y, rEdge - cellW - gap, row2Y + pillH);
+        } else {
+            // Narrow side pillars (e.g. 16:9 PSP widescreen):
+            // Stack slim vertical pills along the extreme left & right edges to keep top center clear!
+            float slimW = Math.max(78f, Math.min(unit * 0.125f, Math.max(usableSideW, 96f)));
+            float slimH = Math.max(Math.min(unit * 0.060f, 64f), 38f);
+            float rEdge = w - edgePad;
+
+            // Left column: 投币, 开始, E/L
+            buttons.get(6).rect.set(edgePad, topY, edgePad + slimW, topY + slimH);
+            buttons.get(7).rect.set(edgePad, topY + (slimH + gap), edgePad + slimW, topY + slimH * 2f + gap);
+            buttons.get(4).rect.set(edgePad, topY + (slimH + gap) * 2f, edgePad + slimW, topY + slimH * 3f + gap * 2f);
+
+            // Right column: ☰菜单, ⚡连发, 📐布局, F/R
+            buttons.get(10).rect.set(rEdge - slimW, topY, rEdge, topY + slimH);
+            buttons.get(8).rect.set(rEdge - slimW, topY + (slimH + gap), rEdge, topY + slimH * 2f + gap);
+            buttons.get(9).rect.set(rEdge - slimW, topY + (slimH + gap) * 2f, rEdge, topY + slimH * 3f + gap * 2f);
+            buttons.get(5).rect.set(rEdge - slimW, topY + (slimH + gap) * 3f, rEdge, topY + slimH * 4f + gap * 3f);
+        }
     }
 
     private void setCircle(TouchButton b, float cx, float cy, float r) {
@@ -381,7 +410,11 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         this.hudIsClient = isClient;
         this.hudPingMs = pingMs;
         if (aspect > 0.3f && aspect < 4.0f) {
+            boolean aspectChanged = Math.abs(this.aspectRatio - aspect) > 0.05f;
             this.aspectRatio = aspect;
+            if (aspectChanged && getWidth() > 0 && getHeight() > 0) {
+                layoutControls(getWidth(), getHeight());
+            }
         }
         this.uiDirty = true;
     }
