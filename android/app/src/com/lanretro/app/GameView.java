@@ -88,6 +88,20 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private volatile boolean uiDirty = true;
     private volatile int renderFps = 0;
 
+    // Slab landscape edge-docked half-hidden pull-out drawers (left: Coin/Start, right: Turbo/Layout/Menu)
+    private static final long DOCK_AUTO_HIDE_MS = 5000L;
+    private volatile boolean leftDockOpen = false;
+    private volatile boolean rightDockOpen = false;
+    private volatile long leftDockTouchMs = 0L;
+    private volatile long rightDockTouchMs = 0L;
+    private float dockHandleR = 38f;
+    private float leftHandleCx = 0f, leftHandleCy = 0f;
+    private float rightHandleCx = 0f, rightHandleCy = 0f;
+    private final RectF leftHandleHit = new RectF();
+    private final RectF rightHandleHit = new RectF();
+    private final RectF leftDrawerBg = new RectF();
+    private final RectF rightDrawerBg = new RectF();
+
     // Layout & controller config
     private volatile int layoutMode = LAYOUT_AUTO;
     private volatile float splitRatio = 0.50f;    // 50% display / 50% keyboard deck for foldable crease alignment
@@ -353,49 +367,42 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         setCircle(buttons.get(2), clusterRight - dx * 0.90f, clusterBottom - dy + btnR * 0.14f, btnR);
         setCircle(buttons.get(3), clusterRight + btnR * 0.06f, clusterBottom - dy - btnR * 0.34f, btnR);
 
-        // Top & shoulder pills: pack strictly inside the left/right black pillars whenever available
-        // so NOTHING overlaps the top of the game screen (HP bars, timer, PUSH START)!
-        float topY = Math.max(h * 0.024f, 14f);
-        float gap = Math.max(unit * 0.012f, 10f);
-        float pillH = Math.max(Math.min(unit * 0.068f, 74f), 42f);
-        float row2Y = topY + pillH + gap;
-        float usableSideW = pillarW - edgePad - 10f;
+        // Left & right edge-docked half-hidden floating tabs (tap to slide out Coin/Start or Turbo/Layout/Menu)
+        float dockTopY = Math.max(h * 0.055f, 24f);
+        dockHandleR = Math.max(Math.min(unit * 0.044f, 46f), 30f);
+        float handleCy = dockTopY + dockHandleR;
+        float pillH = Math.max(Math.min(unit * 0.068f, 72f), 44f);
+        float pillW = Math.max(Math.min(unit * 0.135f, 146f), 88f);
+        float gap = Math.max(unit * 0.011f, 10f);
+        float drawerPad = 12f;
+        float btnTop = handleCy - pillH * 0.5f;
+        float btnBot = handleCy + pillH * 0.5f;
 
-        if (usableSideW >= 220f) {
-            // Wide side pillars (e.g. 4:3 arcade/FC/SFC/PS1 on 19:9~21:9 slab phones):
-            // 2-column compact grid completely inside each black pillar — ZERO video overlap!
-            float maxCellW = Math.min(unit * 0.145f, (usableSideW - gap) * 0.5f);
-            float cellW = Math.max(76f, maxCellW);
+        // Left half-hidden tab & slide-out drawer: [‹] [投币] [开始]
+        leftHandleCx = dockHandleR * 0.24f;
+        leftHandleCy = handleCy;
+        leftHandleHit.set(0f, handleCy - dockHandleR * 1.35f, dockHandleR * 1.55f, handleCy + dockHandleR * 1.35f);
+        float leftStartX = dockHandleR * 1.25f;
+        buttons.get(6).rect.set(leftStartX, btnTop, leftStartX + pillW, btnBot);
+        buttons.get(7).rect.set(leftStartX + pillW + gap, btnTop, leftStartX + pillW * 2f + gap, btnBot);
+        leftDrawerBg.set(-24f, btnTop - drawerPad, leftStartX + pillW * 2f + gap + drawerPad, btnBot + drawerPad);
 
-            // Left pillar: Row 1 = [投币] [开始], Row 2 = [E / L] (HUD pill sits right below E/L)
-            buttons.get(6).rect.set(edgePad, topY, edgePad + cellW, topY + pillH);
-            buttons.get(7).rect.set(edgePad + cellW + gap, topY, edgePad + cellW * 2f + gap, topY + pillH);
-            buttons.get(4).rect.set(edgePad, row2Y, edgePad + cellW * 1.25f, row2Y + pillH);
+        // Right half-hidden tab & slide-out drawer: [⚡连发] [📐布局] [☰菜单] [›]
+        rightHandleCx = w - dockHandleR * 0.24f;
+        rightHandleCy = handleCy;
+        rightHandleHit.set(w - dockHandleR * 1.55f, handleCy - dockHandleR * 1.35f, w, handleCy + dockHandleR * 1.35f);
+        float rightEndX = w - dockHandleR * 1.25f;
+        buttons.get(10).rect.set(rightEndX - pillW, btnTop, rightEndX, btnBot);
+        buttons.get(9).rect.set(rightEndX - pillW * 2f - gap, btnTop, rightEndX - pillW - gap, btnBot);
+        buttons.get(8).rect.set(rightEndX - pillW * 3f - gap * 2f, btnTop, rightEndX - pillW * 2f - gap * 2f, btnBot);
+        rightDrawerBg.set(rightEndX - pillW * 3f - gap * 2f - drawerPad, btnTop - drawerPad, w + 24f, btnBot + drawerPad);
 
-            // Right pillar: Row 1 = [📐布局] [☰菜单], Row 2 = [⚡连发] [F / R]
-            float rEdge = w - edgePad;
-            buttons.get(10).rect.set(rEdge - cellW, topY, rEdge, topY + pillH);
-            buttons.get(9).rect.set(rEdge - cellW * 2f - gap, topY, rEdge - cellW - gap, topY + pillH);
-            buttons.get(5).rect.set(rEdge - cellW, row2Y, rEdge, row2Y + pillH);
-            buttons.get(8).rect.set(rEdge - cellW * 2f - gap, row2Y, rEdge - cellW - gap, row2Y + pillH);
-        } else {
-            // Narrow side pillars (e.g. 16:9 PSP widescreen):
-            // Stack slim vertical pills along the extreme left & right edges to keep top center clear!
-            float slimW = Math.max(78f, Math.min(unit * 0.125f, Math.max(usableSideW, 96f)));
-            float slimH = Math.max(Math.min(unit * 0.060f, 64f), 38f);
-            float rEdge = w - edgePad;
-
-            // Left column: 投币, 开始, E/L
-            buttons.get(6).rect.set(edgePad, topY, edgePad + slimW, topY + slimH);
-            buttons.get(7).rect.set(edgePad, topY + (slimH + gap), edgePad + slimW, topY + slimH * 2f + gap);
-            buttons.get(4).rect.set(edgePad, topY + (slimH + gap) * 2f, edgePad + slimW, topY + slimH * 3f + gap * 2f);
-
-            // Right column: ☰菜单, ⚡连发, 📐布局, F/R
-            buttons.get(10).rect.set(rEdge - slimW, topY, rEdge, topY + slimH);
-            buttons.get(8).rect.set(rEdge - slimW, topY + (slimH + gap), rEdge, topY + slimH * 2f + gap);
-            buttons.get(9).rect.set(rEdge - slimW, topY + (slimH + gap) * 2f, rEdge, topY + slimH * 3f + gap * 2f);
-            buttons.get(5).rect.set(rEdge - slimW, topY + (slimH + gap) * 3f, rEdge, topY + slimH * 4f + gap * 3f);
-        }
+        // Shoulder E/L & F/R positioned cleanly in the side margins below the edge tabs
+        float shW = Math.max(Math.min(unit * 0.16f, 172f), 100f);
+        float shH = Math.max(Math.min(unit * 0.068f, 70f), 44f);
+        float shY = btnBot + drawerPad + Math.max(h * 0.032f, 20f);
+        buttons.get(4).rect.set(edgePad, shY, edgePad + shW, shY + shH);
+        buttons.get(5).rect.set(w - edgePad - shW, shY, w - edgePad, shY + shH);
     }
 
     private void setCircle(TouchButton b, float cx, float cy, float r) {
@@ -576,6 +583,19 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 }
             }
 
+            // Auto-tuck expanded slab edge drawers back to half-hidden after 5s of idle
+            if (!resolvedSplitDeck && (leftDockOpen || rightDockOpen)) {
+                long nowMs = System.currentTimeMillis();
+                if (leftDockOpen && (nowMs - leftDockTouchMs) > DOCK_AUTO_HIDE_MS) {
+                    leftDockOpen = false;
+                    uiDirty = true;
+                }
+                if (rightDockOpen && (nowMs - rightDockTouchMs) > DOCK_AUTO_HIDE_MS) {
+                    rightDockOpen = false;
+                    uiDirty = true;
+                }
+            }
+
             boolean shouldDraw = hasNewFrame || uiDirty || resyncing;
             boolean posted = false;
             if (shouldDraw) {
@@ -736,9 +756,29 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
 
         c.drawCircle(stickKnobX, stickKnobY, stickRadius * 0.40f, stickKnobPaint);
 
+        // In slab landscape mode, draw sleek translucent backdrop behind expanded edge drawers
+        if (!resolvedSplitDeck) {
+            if (leftDockOpen) {
+                float r = leftDrawerBg.height() * 0.5f;
+                c.drawRoundRect(leftDrawerBg, r, r, hudCardBgPaint);
+                hudBorderPaint.setColor(0x9900CEC9);
+                hudBorderPaint.setStrokeWidth(2.4f);
+                c.drawRoundRect(leftDrawerBg, r, r, hudBorderPaint);
+            }
+            if (rightDockOpen) {
+                float r = rightDrawerBg.height() * 0.5f;
+                c.drawRoundRect(rightDrawerBg, r, r, hudCardBgPaint);
+                hudBorderPaint.setColor(0x996C5CE7);
+                hudBorderPaint.setStrokeWidth(2.4f);
+                c.drawRoundRect(rightDrawerBg, r, r, hudBorderPaint);
+            }
+        }
+
         // Action & Deck buttons
         btnStrokePaint.setColor(applyAlpha(0xFFFFFF, resolvedSplitDeck ? 0.55f : overlayAlpha * 0.65f));
-        for (TouchButton b : buttons) {
+        for (int bi = 0; bi < buttons.size(); bi++) {
+            if (!isButtonVisibleInCurrentState(bi)) continue;
+            TouchButton b = buttons.get(bi);
             boolean isTurboActiveBtn = (b.actionId == 2 && turboEnabled);
             boolean active = b.pressed || isTurboActiveBtn;
             btnFillPaint.setColor(applyAlpha(active ? b.activeColor : b.fillColor, active ? activeAlpha : baseAlpha));
@@ -772,8 +812,45 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
         }
 
+        // Draw left & right half-hidden floating edge tabs in slab landscape mode
+        if (!resolvedSplitDeck) {
+            drawEdgeDockHandle(c, leftHandleCx, leftHandleCy, dockHandleR,
+                    leftDockOpen ? "‹" : "币", 0xFF00CEC9, leftDockOpen, false);
+            drawEdgeDockHandle(c, rightHandleCx, rightHandleCy, dockHandleR,
+                    rightDockOpen ? "›" : "☰", 0xFF6C5CE7, rightDockOpen, turboEnabled && !rightDockOpen);
+        }
+
         // Draw compact corner status pill (or expanded translucent detail card) cleanly on top
         drawCornerHud(c, cw, ch);
+    }
+
+    private boolean isButtonVisibleInCurrentState(int idx) {
+        if (resolvedSplitDeck) return true;
+        if (idx == 6 || idx == 7) return leftDockOpen;
+        if (idx == 8 || idx == 9 || idx == 10) return rightDockOpen;
+        return true;
+    }
+
+    private void drawEdgeDockHandle(Canvas c, float cx, float cy, float r,
+                                    String glyph, int accentColor, boolean open, boolean showTurboDot) {
+        // Half-hidden frosted floating pill tucked into screen edge (subtle when idle, crisp when expanded)
+        float alpha = open ? 0.92f : Math.max(0.45f, overlayAlpha * 0.68f);
+        btnFillPaint.setColor(applyAlpha(open ? accentColor : 0x1A2036, alpha));
+        c.drawCircle(cx, cy, r, btnFillPaint);
+        hudBorderPaint.setColor(applyAlpha(open ? 0xFFFFFF : accentColor, open ? 0.85f : 0.78f));
+        hudBorderPaint.setStrokeWidth(2.8f);
+        c.drawCircle(cx, cy, r, hudBorderPaint);
+
+        btnTextPaint.setTextSize(Math.max(r * 0.72f, 22f));
+        Paint.FontMetrics fm = btnTextPaint.getFontMetrics();
+        float ty = cy - (fm.ascent + fm.descent) * 0.5f;
+        // Nudge glyph slightly inward so it sits cleanly inside the visible half of the edge circle
+        float offsetX = (cx < getWidth() * 0.5f) ? (r * 0.24f) : (-r * 0.24f);
+        c.drawText(glyph, cx + offsetX, ty, btnTextPaint);
+
+        if (showTurboDot) {
+            drawTurboBadge(c, cx - r * 0.55f, cy - r * 0.55f, Math.max(r * 0.26f, 11f));
+        }
     }
 
     private void drawCornerHud(Canvas c, int cw, int ch) {
@@ -948,15 +1025,35 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             case MotionEvent.ACTION_POINTER_DOWN: {
                 float x = event.getX(idx);
                 float y = event.getY(idx);
+
+                // In slab landscape mode, tapping left/right half-hidden edge tabs toggles their drawers
+                if (!resolvedSplitDeck) {
+                    if (leftHandleHit.contains(x, y)) {
+                        leftDockOpen = !leftDockOpen;
+                        leftDockTouchMs = System.currentTimeMillis();
+                        uiDirty = true;
+                        return true;
+                    }
+                    if (rightHandleHit.contains(x, y)) {
+                        rightDockOpen = !rightDockOpen;
+                        rightDockTouchMs = System.currentTimeMillis();
+                        uiDirty = true;
+                        return true;
+                    }
+                }
+
                 // First check UI action buttons (Menu / Turbo / Layout)
                 int uiActionIdx = findUiActionButtonAt(x, y);
                 if (uiActionIdx >= 0) {
                     TouchButton b = buttons.get(uiActionIdx);
                     if (b.actionId == 1) {
+                        rightDockOpen = false;
                         if (callback != null) post(callback::onOpenMenu);
                     } else if (b.actionId == 2) {
+                        rightDockTouchMs = System.currentTimeMillis();
                         if (callback != null) post(callback::onToggleTurboQuick);
                     } else if (b.actionId == 3) {
+                        rightDockOpen = false;
                         if (callback != null) post(callback::onCycleLayoutQuick);
                     }
                     return true;
@@ -965,6 +1062,9 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 float major = event.getTouchMajor(idx);
                 int hitBits = computeHitButtonIndicesMask(x, y, major);
                 if (hitBits != 0) {
+                    if (!resolvedSplitDeck && ((hitBits & ((1 << 6) | (1 << 7))) != 0)) {
+                        leftDockTouchMs = System.currentTimeMillis();
+                    }
                     pointerToBtnBits.put(pid, hitBits);
                 } else if (stickPointerId == -1 && x < stickTouchZoneMaxX && y > stickTouchZoneMinY) {
                     stickPointerId = pid;
@@ -1018,6 +1118,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     private int findUiActionButtonAt(float x, float y) {
         for (int i = 0; i < buttons.size(); i++) {
+            if (!isButtonVisibleInCurrentState(i)) continue;
             TouchButton b = buttons.get(i);
             if (b.actionId != 0 && b.hit(x, y)) return i;
         }
@@ -1031,6 +1132,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int computeHitButtonIndicesMask(float x, float y, float touchMajor) {
         int mask = 0;
         for (int i = 0; i < buttons.size(); i++) {
+            if (!isButtonVisibleInCurrentState(i)) continue;
             TouchButton b = buttons.get(i);
             if (b.actionId != 0) continue;
             if (b.isRect) {
