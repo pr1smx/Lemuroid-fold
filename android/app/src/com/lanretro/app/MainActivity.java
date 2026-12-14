@@ -8,7 +8,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.net.wifi.p2p.WifiP2pDevice;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -71,11 +73,17 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private static final int REQ_IMPORT_BIOS_FOLDER = 1004;
     private static final int REQ_BIND_ROM_FOLDER    = 1005;
     private static final int REQ_ALL_FILES_PERM     = 1006;
+    private static final int REQ_WIFI_DIRECT_PERM   = 1007;
     private static final String PREFS_NAME = "lanretro_prefs";
     private static final String GITHUB_REPO = "pr1smx/Lemuroid-fold";
     private static final String GITHUB_RELEASES_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
     private static final String GITHUB_RELEASES_WEB = "https://github.com/" + GITHUB_REPO + "/releases";
     private boolean pendingBindAfterPerm = false;
+    private int pendingDirectAction = 0; // 1 = create host group, 2 = discover peers
+    private WifiDirectHelper wifiDirect;
+    private AlertDialog directPeersDialog;
+    private LinearLayout directPeersListBox;
+    private TextView tvDirectPeersHint;
     private File pendingInstallApk = null;
     private String updateStatusSummary = "点击检查 GitHub Release 最新版本";
 
@@ -193,6 +201,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         NativeBridge.nativeInit(nativeLibDir, runtimeDir.getAbsolutePath(), defaultNick);
         NativeBridge.nativeTriggerScan();
 
+        initWifiDirect();
         buildUi();
         applyControlPrefsToView();
         if (lockOrientation) {
@@ -222,6 +231,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 pendingInstallApk = null;
                 launchApkInstaller(apk);
             }
+        }
+        if (wifiDirect != null) {
+            wifiDirect.refreshState();
         }
     }
 
@@ -496,6 +508,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         stopAudioThread();
         if (gameView != null) {
             gameView.stopLoop();
+        }
+        if (wifiDirect != null) {
+            wifiDirect.destroy();
         }
         NativeBridge.nativeLeaveGame();
         try {
@@ -805,7 +820,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
 
     private String buildLobbySignature(JSONObject obj) {
         if (currentTab == 0) {
-            return "T0:" + obj.optJSONArray("rooms");
+            String p2pSig = (wifiDirect != null) ? wifiDirect.getSignature() : "";
+            return "T0:" + p2pSig + ":" + obj.optJSONArray("rooms");
         } else if (currentTab == 1) {
             return "T1:" + selectedGameCategory + ":" + obj.optInt("display_mode")
                     + ":" + obj.optString("roms_dir")
@@ -896,17 +912,252 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         return card;
     }
 
+    private void initWifiDirect() {
+        wifiDirect = new WifiDirectHelper(this, new WifiDirectHelper.Listener() {
+            private boolean wasGroupFormed = false;
+
+            @Override
+            public void onDirectStateChanged() {
+                uiHandler.post(() -> {
+                    boolean nowFormed = wifiDirect != null && wifiDirect.groupFormed;
+                    if (nowFormed && !wasGroupFormed) {
+                        NativeBridge.nativeTriggerScan();
+                        if (directPeersDialog != null && directPeersDialog.isShowing()) {
+                            directPeersDialog.dismiss();
+                        }
+                    }
+                    wasGroupFormed = nowFormed;
+                    lastLobbySignature = "";
+                    if ("lobby".equals(currentMode) && currentTab == 0) {
+                        renderLobbyContent();
+                    }
+                });
+            }
+
+            @Override
+            public void onDirectPeersUpdated(java.util.List<WifiP2pDevice> peers) {
+                uiHandler.post(() -> refreshDirectPeersDialog(peers));
+            }
+
+            @Override
+            public void onDirectMessage(String msg, boolean isError) {
+                uiHandler.post(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_SHORT).show());
+            }
+        });
+        wifiDirect.refreshState();
+    }
+
+    private void runWifiDirectAction(int action) {
+        if (wifiDirect == null || !wifiDirect.isSupported()) {
+            Toast.makeText(this, "当前设备不支持 Wi-Fi Direct 面对面直连", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!wifiDirect.isWifiRadioOn()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("需要开启 Wi-Fi 开关")
+                    .setMessage("面对面直连无需连接路由器或消耗流量，但需要打开手机的 Wi-Fi 无线开关。是否现在打开？")
+                    .setPositiveButton("去打开 Wi-Fi", (d, w) -> {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+                        } catch (Throwable ignored) {
+                        }
+                    })
+                    .setNegativeButton("取消", null)
+                    .show();
+            return;
+        }
+        if (!wifiDirect.hasRequiredPermissions()) {
+            pendingDirectAction = action;
+            requestPermissions(WifiDirectHelper.requiredPermissions(), REQ_WIFI_DIRECT_PERM);
+            return;
+        }
+        if (action == 1) {
+            wifiDirect.startHostGroup();
+        } else if (action == 2) {
+            showDirectPeersDialog();
+            wifiDirect.startPeerDiscovery();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_WIFI_DIRECT_PERM) {
+            boolean allGranted = grantResults != null && grantResults.length > 0;
+            if (grantResults != null) {
+                for (int r : grantResults) {
+                    if (r != PackageManager.PERMISSION_GRANTED) {
+                        allGranted = false;
+                        break;
+                    }
+                }
+            }
+            int act = pendingDirectAction;
+            pendingDirectAction = 0;
+            if (allGranted && act != 0) {
+                runWifiDirectAction(act);
+            } else {
+                Toast.makeText(this, "需要授予附近设备/定位权限才能搜索面对面手机", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void showDirectPeersDialog() {
+        if (directPeersDialog != null && directPeersDialog.isShowing()) {
+            directPeersDialog.dismiss();
+        }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(12), dp(18), dp(8));
+
+        tvDirectPeersHint = new TextView(this);
+        tvDirectPeersHint.setText("🔍 正在搜索附近手机（请让主机先点「📡 创建直连」）...");
+        tvDirectPeersHint.setTextSize(13f);
+        tvDirectPeersHint.setPadding(0, 0, 0, dp(10));
+        box.addView(tvDirectPeersHint);
+
+        ScrollView sv = new ScrollView(this);
+        directPeersListBox = new LinearLayout(this);
+        directPeersListBox.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(directPeersListBox);
+        box.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240)));
+
+        directPeersDialog = new AlertDialog.Builder(this)
+                .setTitle("📡 选择附近主机手机")
+                .setView(box)
+                .setNeutralButton("🔄 重新扫描", null)
+                .setNegativeButton("关闭", null)
+                .create();
+        directPeersDialog.show();
+        Button btnRescan = directPeersDialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        if (btnRescan != null) {
+            btnRescan.setOnClickListener(v -> {
+                if (tvDirectPeersHint != null) {
+                    tvDirectPeersHint.setText("🔍 正在重新搜索附近面对面手机...");
+                }
+                wifiDirect.startPeerDiscovery();
+            });
+        }
+        refreshDirectPeersDialog(wifiDirect.getPeersSnapshot());
+    }
+
+    private void refreshDirectPeersDialog(java.util.List<WifiP2pDevice> peers) {
+        if (directPeersDialog == null || !directPeersDialog.isShowing() || directPeersListBox == null) {
+            return;
+        }
+        directPeersListBox.removeAllViews();
+        if (peers == null || peers.isEmpty()) {
+            if (tvDirectPeersHint != null) {
+                tvDirectPeersHint.setText("暂未发现附近设备，请确认两台手机 Wi-Fi 开关已开且主机已点「📡 创建直连」...");
+            }
+            return;
+        }
+        if (tvDirectPeersHint != null) {
+            tvDirectPeersHint.setText("发现 " + peers.size() + " 台附近设备，点击房主手机即可面对面直连：");
+        }
+        for (WifiP2pDevice dev : peers) {
+            String name = (dev.deviceName != null && !dev.deviceName.trim().isEmpty())
+                    ? dev.deviceName.trim() : dev.deviceAddress;
+            String badge = dev.isGroupOwner() ? "👑 房主  " : "📱 ";
+            String status = WifiDirectHelper.deviceStatusLabel(dev.status);
+            Button item = makeBtn(badge + name + "  (" + status + ")",
+                    dev.isGroupOwner() ? ACCENT : 0xFF283048);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            item.setTextSize(13.5f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(8);
+            item.setOnClickListener(v -> {
+                wifiDirect.connectToPeer(dev);
+                if (directPeersDialog != null && directPeersDialog.isShowing()) {
+                    directPeersDialog.dismiss();
+                }
+            });
+            directPeersListBox.addView(item, lp);
+        }
+    }
+
     private void renderLanTab() {
-        // Tip banner
-        LinearLayout tip = makeCard();
-        TextView tvTip = new TextView(this);
-        tvTip.setText("✨ 跨平台零配置互联：支持 Android ↔ Windows ↔ macOS ↔ Android 局域网联机！\n"
-                + "• 折叠屏展开自动切换【上半屏纯画面 + 下半屏掌机手柄】\n"
-                + "• 直板手机自动切换【横屏全屏 + 透明虚拟按键】，均支持单键独立连发设置。");
-        tvTip.setTextColor(TEXT_SUB);
-        tvTip.setTextSize(12.5f);
-        tip.addView(tvTip);
-        contentHost.addView(tip);
+        // Face-to-Face Offline Wi-Fi Direct card (no router / no cellular data required)
+        LinearLayout p2pCard = makeCard();
+        TextView tvP2pTitle = new TextView(this);
+        tvP2pTitle.setText("📡 面对面免 Wi-Fi 直连 (无需路由器 / 零流量)");
+        tvP2pTitle.setTextColor(TEXT_MAIN);
+        tvP2pTitle.setTextSize(14.5f);
+        tvP2pTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        p2pCard.addView(tvP2pTitle);
+
+        boolean p2pFormed = wifiDirect != null && wifiDirect.groupFormed;
+        boolean p2pOwner = wifiDirect != null && wifiDirect.isGroupOwner;
+        String p2pGoIp = (wifiDirect != null && !wifiDirect.groupOwnerIp.isEmpty())
+                ? wifiDirect.groupOwnerIp : "192.168.49.1";
+
+        TextView tvP2pStatus = new TextView(this);
+        StringBuilder sb = new StringBuilder();
+        sb.append(wifiDirect != null ? wifiDirect.statusText : "当前设备不支持直连");
+        if (p2pFormed && p2pOwner && !wifiDirect.groupSsid.isEmpty()) {
+            sb.append("\n热点名: ").append(wifiDirect.groupSsid);
+            if (!wifiDirect.groupPassphrase.isEmpty()) {
+                sb.append("   密码: ").append(wifiDirect.groupPassphrase);
+            }
+        }
+        tvP2pStatus.setText(sb.toString());
+        tvP2pStatus.setTextColor(p2pFormed ? ACCENT_CYAN : TEXT_SUB);
+        tvP2pStatus.setTextSize(12.5f);
+        tvP2pStatus.setPadding(0, dp(4), 0, dp(8));
+        p2pCard.addView(tvP2pStatus);
+
+        LinearLayout p2pRow = new LinearLayout(this);
+        p2pRow.setOrientation(LinearLayout.HORIZONTAL);
+        if (!p2pFormed) {
+            Button btnCreateDirect = makeBtn("📡 创建直连 (主机)", ACCENT);
+            btnCreateDirect.setTextSize(13f);
+            btnCreateDirect.setOnClickListener(v -> runWifiDirectAction(1));
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            lp1.rightMargin = dp(8);
+            p2pRow.addView(btnCreateDirect, lp1);
+
+            Button btnScanDirect = makeBtn("🔍 搜附近手机 (分机)", ACCENT_CYAN);
+            btnScanDirect.setTextColor(0xFF071318);
+            btnScanDirect.setTextSize(13f);
+            btnScanDirect.setOnClickListener(v -> runWifiDirectAction(2));
+            p2pRow.addView(btnScanDirect, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        } else if (p2pOwner) {
+            Button btnGoGames = makeBtn("🎮 去游戏库开房", ACCENT_CYAN);
+            btnGoGames.setTextColor(0xFF071318);
+            btnGoGames.setTextSize(13f);
+            btnGoGames.setOnClickListener(v -> {
+                currentTab = 1;
+                updateTabStyles();
+                lastLobbySignature = "";
+                renderLobbyContent();
+            });
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(40), 1.3f);
+            lp1.rightMargin = dp(8);
+            p2pRow.addView(btnGoGames, lp1);
+
+            Button btnStopP2p = makeBtn("断开直连", 0xFF3A304A);
+            btnStopP2p.setTextSize(13f);
+            btnStopP2p.setOnClickListener(v -> wifiDirect.disconnect());
+            p2pRow.addView(btnStopP2p, new LinearLayout.LayoutParams(0, dp(40), 0.7f));
+        } else {
+            Button btnJoinDirect = makeBtn("⚡ 一键加入对方房间", ACCENT_CYAN);
+            btnJoinDirect.setTextColor(0xFF071318);
+            btnJoinDirect.setTextSize(13f);
+            btnJoinDirect.setOnClickListener(v ->
+                    NativeBridge.nativeJoinRoom(p2pGoIp, 45679, "面对面直连 (" + p2pGoIp + ")"));
+            LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(40), 1.3f);
+            lp1.rightMargin = dp(8);
+            p2pRow.addView(btnJoinDirect, lp1);
+
+            Button btnStopP2p = makeBtn("断开直连", 0xFF3A304A);
+            btnStopP2p.setTextSize(13f);
+            btnStopP2p.setOnClickListener(v -> wifiDirect.disconnect());
+            p2pRow.addView(btnStopP2p, new LinearLayout.LayoutParams(0, dp(40), 0.7f));
+        }
+        p2pCard.addView(p2pRow);
+        contentHost.addView(p2pCard);
 
         // Discovered rooms
         JSONArray rooms = lastStatus.optJSONArray("rooms");
