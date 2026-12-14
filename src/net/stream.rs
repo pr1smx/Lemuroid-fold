@@ -5,8 +5,9 @@ use anyhow::{Result, anyhow};
 /// HD cores like PPSSPP (960x544) scale down 2x to keep LAN bandwidth & CPU ultra-low.
 const MAX_NATIVE_WIDTH: usize = 640;
 const MAX_NATIVE_HEIGHT: usize = 480;
-/// Periodic keyframe interval (~1 second at 60 FPS) for instant recovery after drops.
-const KEYFRAME_INTERVAL: u32 = 60;
+/// Periodic keyframe interval (~5 seconds at 60 FPS on reliable TCP).
+/// Avoids unnecessary 140KB keyframe spikes every 1s while keeping fast recovery.
+const KEYFRAME_INTERVAL: u32 = 300;
 /// Hard safety cap on decoded frame dimensions to prevent OOM on malformed packets.
 const MAX_STREAM_PIXELS: usize = 1280 * 720;
 
@@ -388,8 +389,110 @@ impl StreamEncoder {
         Some(self.finish_encode(out_w as u16, out_h as u16, force_keyframe))
     }
 
+#[inline]
+fn find_best_motion_shift(
+    prev: &[u16],
+    cur: &[u16],
+    w: usize,
+    h: usize,
+) -> (i8, i8) {
+    if w < 32 || h < 32 || prev.len() < w * h || cur.len() < w * h {
+        return (0, 0);
+    }
+    const MARGIN: usize = 10;
+    let span_x = w - MARGIN * 2;
+    let span_y = h - MARGIN * 2;
+    // 32 deterministic interior sample coordinates (8x4 grid)
+    let mut sx = [0usize; 8];
+    let mut sy = [0usize; 4];
+    for i in 0..8 {
+        sx[i] = MARGIN + (span_x * (i * 2 + 1)) / 16;
+    }
+    for j in 0..4 {
+        sy[j] = MARGIN + (span_y * (j * 2 + 1)) / 8;
+    }
+
+    let score = |dx: i32, dy: i32| -> u32 {
+        let mut hits = 0u32;
+        for &y in &sy {
+            let py = (y as i32 - dy) as usize;
+            let cur_row = y * w;
+            let prev_row = py * w;
+            for &x in &sx {
+                let px = (x as i32 - dx) as usize;
+                if cur[cur_row + x] == prev[prev_row + px] {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    };
+
+    let zero_hits = score(0, 0);
+    if zero_hits >= 27 {
+        return (0, 0);
+    }
+
+    let mut best_dx: i32 = 0;
+    let mut best_dy: i32 = 0;
+    let mut best_hits = zero_hits;
+
+    // 1. Pure vertical shifts (boss slam / ground impact screen shake: dy in -8..=8)
+    for dy in -8..=8 {
+        if dy == 0 {
+            continue;
+        }
+        let h_cnt = score(0, dy);
+        if h_cnt > best_hits {
+            best_hits = h_cnt;
+            best_dx = 0;
+            best_dy = dy;
+        }
+    }
+    // 2. Pure horizontal shifts (side-scrolling walk/dash: dx in -8..=8)
+    for dx in -8..=8 {
+        if dx == 0 {
+            continue;
+        }
+        let h_cnt = score(dx, 0);
+        if h_cnt > best_hits {
+            best_hits = h_cnt;
+            best_dx = dx;
+            best_dy = 0;
+        }
+    }
+    // 3. Small diagonal shifts (scroll + shake simultaneously)
+    if best_hits < 24 {
+        for dy in -4..=4 {
+            if dy == 0 {
+                continue;
+            }
+            for dx in -4..=4 {
+                if dx == 0 {
+                    continue;
+                }
+                let h_cnt = score(dx, dy);
+                if h_cnt > best_hits {
+                    best_hits = h_cnt;
+                    best_dx = dx;
+                    best_dy = dy;
+                }
+            }
+        }
+    }
+
+    // Require clear improvement over (0, 0) so static scenes stay on the zero-shift fast path
+    if best_hits >= zero_hits + 4 {
+        (best_dx as i8, best_dy as i8)
+    } else {
+        (0, 0)
+    }
+}
+
     fn finish_encode(&mut self, out_w: u16, out_h: u16, force_keyframe: bool) -> EncodedVideo {
-        let pixel_count = (out_w as usize) * (out_h as usize);
+        let w = out_w as usize;
+        let h = out_h as usize;
+        let pixel_count = w * h;
         let is_keyframe = force_keyframe
             || out_w != self.prev_w
             || out_h != self.prev_h
@@ -399,23 +502,60 @@ impl StreamEncoder {
         self.raw_bytes.clear();
         self.raw_bytes.reserve(pixel_count * 2);
 
-        if is_keyframe {
+        let data_lz4 = if is_keyframe {
             for &c in &self.cur_rgb565 {
                 self.raw_bytes.extend_from_slice(&c.to_le_bytes());
             }
             self.frames_since_keyframe = 0;
+            lz4_compress(&self.raw_bytes)
         } else {
-            for (&cur, &prev) in self.cur_rgb565.iter().zip(self.prev_rgb565.iter()) {
-                self.raw_bytes.extend_from_slice(&(cur ^ prev).to_le_bytes());
+            let (dx, dy) = Self::find_best_motion_shift(&self.prev_rgb565, &self.cur_rgb565, w, h);
+            if dx == 0 && dy == 0 {
+                for (&cur, &prev) in self.cur_rgb565.iter().zip(self.prev_rgb565.iter()) {
+                    self.raw_bytes.extend_from_slice(&(cur ^ prev).to_le_bytes());
+                }
+            } else {
+                let dxi = dx as i32;
+                let dyi = dy as i32;
+                let wi = w as i32;
+                let hi = h as i32;
+                for y in 0..h {
+                    let sy = y as i32 - dyi;
+                    let cur_row = y * w;
+                    if sy >= 0 && sy < hi {
+                        let prev_row = (sy as usize) * w;
+                        for x in 0..w {
+                            let sx = x as i32 - dxi;
+                            let pred = if sx >= 0 && sx < wi {
+                                self.prev_rgb565[prev_row + sx as usize]
+                            } else {
+                                0
+                            };
+                            let diff = self.cur_rgb565[cur_row + x] ^ pred;
+                            self.raw_bytes.extend_from_slice(&diff.to_le_bytes());
+                        }
+                    } else {
+                        for x in 0..w {
+                            let c = self.cur_rgb565[cur_row + x];
+                            self.raw_bytes.extend_from_slice(&c.to_le_bytes());
+                        }
+                    }
+                }
             }
             self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
-        }
+            let comp = lz4_compress(&self.raw_bytes);
+            // Prefix delta payload with 2-byte motion vector [dx, dy]
+            let mut out = Vec::with_capacity(comp.len() + 2);
+            out.push(dx as u8);
+            out.push(dy as u8);
+            out.extend_from_slice(&comp);
+            out
+        };
 
         std::mem::swap(&mut self.prev_rgb565, &mut self.cur_rgb565);
         self.prev_w = out_w;
         self.prev_h = out_h;
 
-        let data_lz4 = lz4_compress(&self.raw_bytes);
         EncodedVideo {
             width: out_w,
             height: out_h,
@@ -425,10 +565,11 @@ impl StreamEncoder {
     }
 }
 
-/// Stateful client-side frame decoder: LZ4 decompress + XOR delta reconstruct -> ARGB/RGBA.
+/// Stateful client-side frame decoder: LZ4 decompress + motion-compensated XOR delta -> ARGB/RGBA.
 #[derive(Default)]
 pub struct StreamDecoder {
     prev_rgb565: Vec<u16>,
+    next_rgb565: Vec<u16>,
     scratch_bytes: Vec<u8>,
     width: u16,
     height: u16,
@@ -442,19 +583,24 @@ impl StreamDecoder {
 
     pub fn reset(&mut self) {
         self.prev_rgb565.clear();
+        self.next_rgb565.clear();
         self.width = 0;
         self.height = 0;
         self.has_keyframe = false;
     }
 
-    fn decode_rgb565(
+    /// Decode a keyframe or motion-compensated delta into the internal RGB565 reference buffer.
+    /// Call `write_argb` / `write_rgba` once after draining a burst of frames to avoid redundant conversion!
+    pub fn decode_frame(
         &mut self,
         width: u16,
         height: u16,
         is_keyframe: bool,
         data_lz4: &[u8],
     ) -> Result<bool> {
-        let pixel_count = (width as usize) * (height as usize);
+        let w = width as usize;
+        let h = height as usize;
+        let pixel_count = w * h;
         if pixel_count == 0 || pixel_count > MAX_STREAM_PIXELS {
             return Err(anyhow!("非法的串流画面尺寸: {}x{}", width, height));
         }
@@ -469,9 +615,8 @@ impl StreamDecoder {
             return Ok(false);
         }
 
-        lz4_decompress(data_lz4, pixel_count * 2, &mut self.scratch_bytes)?;
-
         if is_keyframe {
+            lz4_decompress(data_lz4, pixel_count * 2, &mut self.scratch_bytes)?;
             self.prev_rgb565.clear();
             self.prev_rgb565.reserve(pixel_count);
             for chunk in self.scratch_bytes.chunks_exact(2) {
@@ -482,16 +627,83 @@ impl StreamDecoder {
             self.height = height;
             self.has_keyframe = true;
         } else {
-            for (dst, chunk) in self
-                .prev_rgb565
-                .iter_mut()
-                .zip(self.scratch_bytes.chunks_exact(2))
-            {
-                let delta = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *dst ^= delta;
+            if data_lz4.len() < 2 {
+                return Err(anyhow!("增量帧头截断"));
+            }
+            let dx = data_lz4[0] as i8 as i32;
+            let dy = data_lz4[1] as i8 as i32;
+            lz4_decompress(&data_lz4[2..], pixel_count * 2, &mut self.scratch_bytes)?;
+
+            if dx == 0 && dy == 0 {
+                for (dst, chunk) in self
+                    .prev_rgb565
+                    .iter_mut()
+                    .zip(self.scratch_bytes.chunks_exact(2))
+                {
+                    let delta = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    *dst ^= delta;
+                }
+            } else {
+                self.next_rgb565.clear();
+                self.next_rgb565.reserve(pixel_count);
+                let wi = w as i32;
+                let hi = h as i32;
+                for y in 0..h {
+                    let sy = y as i32 - dy;
+                    let row_byte_off = y * w * 2;
+                    if sy >= 0 && sy < hi {
+                        let prev_row = (sy as usize) * w;
+                        for x in 0..w {
+                            let bi = row_byte_off + x * 2;
+                            let delta = u16::from_le_bytes([
+                                self.scratch_bytes[bi],
+                                self.scratch_bytes[bi + 1],
+                            ]);
+                            let sx = x as i32 - dx;
+                            let pred = if sx >= 0 && sx < wi {
+                                self.prev_rgb565[prev_row + sx as usize]
+                            } else {
+                                0
+                            };
+                            self.next_rgb565.push(pred ^ delta);
+                        }
+                    } else {
+                        for x in 0..w {
+                            let bi = row_byte_off + x * 2;
+                            let raw = u16::from_le_bytes([
+                                self.scratch_bytes[bi],
+                                self.scratch_bytes[bi + 1],
+                            ]);
+                            self.next_rgb565.push(raw);
+                        }
+                    }
+                }
+                std::mem::swap(&mut self.prev_rgb565, &mut self.next_rgb565);
             }
         }
         Ok(true)
+    }
+
+    pub fn write_argb(&self, out_argb: &mut Vec<i32>) {
+        out_argb.clear();
+        out_argb.reserve(self.prev_rgb565.len());
+        for &c in &self.prev_rgb565 {
+            let (r, g, b) = rgb565_to_rgb888(c);
+            let px = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            out_argb.push(px as i32);
+        }
+    }
+
+    pub fn write_rgba(&self, out_rgba: &mut Vec<u8>) {
+        out_rgba.clear();
+        out_rgba.reserve(self.prev_rgb565.len() * 4);
+        for &c in &self.prev_rgb565 {
+            let (r, g, b) = rgb565_to_rgb888(c);
+            out_rgba.push(r);
+            out_rgba.push(g);
+            out_rgba.push(b);
+            out_rgba.push(255);
+        }
     }
 
     /// Decode directly into an Android `Bitmap` ARGB_8888 (`0xAARRGGBB` as `i32`) buffer.
@@ -504,16 +716,10 @@ impl StreamDecoder {
         data_lz4: &[u8],
         out_argb: &mut Vec<i32>,
     ) -> Result<bool> {
-        if !self.decode_rgb565(width, height, is_keyframe, data_lz4)? {
+        if !self.decode_frame(width, height, is_keyframe, data_lz4)? {
             return Ok(false);
         }
-        out_argb.clear();
-        out_argb.reserve(self.prev_rgb565.len());
-        for &c in &self.prev_rgb565 {
-            let (r, g, b) = rgb565_to_rgb888(c);
-            let px = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-            out_argb.push(px as i32);
-        }
+        self.write_argb(out_argb);
         Ok(true)
     }
 
@@ -526,18 +732,10 @@ impl StreamDecoder {
         data_lz4: &[u8],
         out_rgba: &mut Vec<u8>,
     ) -> Result<bool> {
-        if !self.decode_rgb565(width, height, is_keyframe, data_lz4)? {
+        if !self.decode_frame(width, height, is_keyframe, data_lz4)? {
             return Ok(false);
         }
-        out_rgba.clear();
-        out_rgba.reserve(self.prev_rgb565.len() * 4);
-        for &c in &self.prev_rgb565 {
-            let (r, g, b) = rgb565_to_rgb888(c);
-            out_rgba.push(r);
-            out_rgba.push(g);
-            out_rgba.push(b);
-            out_rgba.push(255);
-        }
+        self.write_rgba(out_rgba);
         Ok(true)
     }
 }
@@ -645,5 +843,57 @@ mod tests {
         // Zero offset is invalid
         let bad = [0x10u8, 0xAA, 0x00, 0x00];
         assert!(lz4_decompress(&bad, 16, &mut out).is_err());
+    }
+
+    #[test]
+    fn screen_shake_motion_compensation_compresses_boss_slam() {
+        let mut enc = StreamEncoder::new();
+        let mut dec = StreamDecoder::new();
+        let w = 448usize;
+        let h = 224usize;
+        // High-detail textured arcade scene (like Knights of Valour stage floor & wall)
+        let mut frame1 = vec![0i32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 7 + y * 13) & 0xF8) as u32;
+                let g = ((x * 11 ^ y * 5) & 0xFC) as u32;
+                let b = ((x * 3 + y * 19) & 0xF8) as u32;
+                frame1[y * w + x] = (0xFF00_0000u32 | (r << 16) | (g << 8) | b) as i32;
+            }
+        }
+        let kf = enc.encode_argb(w, h, &frame1, true).unwrap();
+
+        // Boss slams ground -> entire screen shakes down by +4 pixels!
+        let mut frame2 = vec![0xFF00_0000u32 as i32; w * h];
+        for y in 4..h {
+            for x in 0..w {
+                frame2[y * w + x] = frame1[(y - 4) * w + x];
+            }
+        }
+        let delta = enc.encode_argb(w, h, &frame2, false).unwrap();
+        assert!(!delta.is_keyframe);
+        assert_eq!(delta.data_lz4[0] as i8, 0);
+        assert_eq!(delta.data_lz4[1] as i8, 4);
+        assert!(
+            delta.data_lz4.len() < 12_000,
+            "Screen shake should compress to < 12KB via motion compensation, got {} bytes",
+            delta.data_lz4.len()
+        );
+
+        let mut out = Vec::new();
+        assert!(dec.decode_to_argb(kf.width, kf.height, kf.is_keyframe, &kf.data_lz4, &mut out).unwrap());
+        assert!(dec.decode_to_argb(delta.width, delta.height, delta.is_keyframe, &delta.data_lz4, &mut out).unwrap());
+        // Check exact reconstruction across interior and shifted rows
+        for y in 4..h {
+            for x in 0..w {
+                assert_eq!(
+                    argb_to_rgb565(out[y * w + x]),
+                    argb_to_rgb565(frame2[y * w + x]),
+                    "mismatch at ({}, {})",
+                    x,
+                    y
+                );
+            }
+        }
     }
 }

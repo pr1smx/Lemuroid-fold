@@ -20,6 +20,7 @@ use egui::{Color32, ColorImage, Key, RichText, TextureHandle, TextureOptions, Ve
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,10 @@ struct DesktopStreamEncodeWorker {
 }
 
 impl DesktopStreamEncodeWorker {
-    fn start(cmd_tx: tokio::sync::mpsc::UnboundedSender<HostCommand>) -> Self {
+    fn start(
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<HostCommand>,
+        media_backlog: Arc<AtomicUsize>,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(DesktopStreamMailbox {
                 pending: None,
@@ -63,8 +67,22 @@ impl DesktopStreamEncodeWorker {
                 loop {
                     let (job, force_kf) = {
                         let mut guard = lock.lock().unwrap();
-                        while guard.pending.is_none() && !guard.shutdown {
-                            guard = cvar.wait(guard).unwrap();
+                        loop {
+                            if guard.shutdown {
+                                break;
+                            }
+                            if guard.pending.is_none() {
+                                guard = cvar.wait(guard).unwrap();
+                                continue;
+                            }
+                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 2 {
+                                let (g, _) = cvar
+                                    .wait_timeout(guard, Duration::from_millis(6))
+                                    .unwrap();
+                                guard = g;
+                                continue;
+                            }
+                            break;
                         }
                         if guard.shutdown {
                             break;
@@ -96,9 +114,10 @@ impl DesktopStreamEncodeWorker {
     }
 
     fn request_keyframe(&self) {
-        let (lock, _) = &*self.state;
+        let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
             guard.force_keyframe = true;
+            cvar.notify_one();
         }
     }
 
@@ -606,7 +625,10 @@ impl LanRetroApp {
                                 is_host: true,
                             }];
                             let stream_worker = if netplay_mode == NetplayMode::Stream {
-                                Some(DesktopStreamEncodeWorker::start(handle.cmd_tx.clone()))
+                                Some(DesktopStreamEncodeWorker::start(
+                                    handle.cmd_tx.clone(),
+                                    Arc::clone(&handle.media_backlog),
+                                ))
                             } else {
                                 None
                             };
@@ -1575,12 +1597,11 @@ impl LanRetroApp {
                                 prod.push_i16_stereo(&audio_pcm);
                             }
                         }
-                        match st.decoder.decode_to_rgba(
+                        match st.decoder.decode_frame(
                             width,
                             height,
                             is_keyframe,
                             &video_lz4,
-                            &mut st.rgba_buf,
                         ) {
                             Ok(true) => {
                                 if aspect_ratio > 0.3 {
@@ -1626,6 +1647,7 @@ impl LanRetroApp {
             }
 
             if let Some((w, h)) = decoded_dim {
+                st.decoder.write_rgba(&mut st.rgba_buf);
                 if st.rgba_buf.len() >= w * h * 4 {
                     let img = ColorImage::from_rgba_unmultiplied([w, h], &st.rgba_buf[..w * h * 4]);
                     let tex_opts = if self.config.pixel_sharp {

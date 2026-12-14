@@ -228,14 +228,14 @@ where
     W: AsyncWriteExt + Unpin,
     T: Serialize,
 {
-    let bytes = bincode::serialize(msg)?;
-    if bytes.len() > MAX_TCP_FRAME_BYTES {
-        return Err(anyhow!("消息超过最大长度限制: {} bytes", bytes.len()));
+    let payload_len = bincode::serialized_size(msg)? as usize;
+    if payload_len > MAX_TCP_FRAME_BYTES {
+        return Err(anyhow!("消息超过最大长度限制: {} bytes", payload_len));
     }
-    let len = bytes.len() as u32;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    let mut framed = Vec::with_capacity(4 + payload_len);
+    framed.extend_from_slice(&(payload_len as u32).to_be_bytes());
+    bincode::serialize_into(&mut framed, msg)?;
+    writer.write_all(&framed).await?;
     Ok(())
 }
 

@@ -5,17 +5,186 @@ use crate::net::protocol::*;
 use crate::net::rom_sync::HostedFileEntry;
 use anyhow::Result;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 const FILE_CHUNK_SIZE: usize = 256 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(25);
+const MAX_CLIENT_MEDIA_QUEUE: usize = 4;
+const MAX_RESCUED_AUDIO_SAMPLES: usize = 4800;
+
+struct ClientMediaInner {
+    frames: VecDeque<HostToClient>,
+    rescued_audio_sr: u32,
+    rescued_audio_pcm: Vec<i16>,
+}
+
+/// Congestion-safe per-client media queue:
+/// - Keyframes ALWAYS clear stale pending frames and are NEVER dropped.
+/// - Audio from any dropped/superseded frames is rescued and attached to the next frame.
+/// - Tracks exact pending count in `global_backlog` so the Host encoder applies smooth backpressure.
+struct ClientMediaQueue {
+    inner: Mutex<ClientMediaInner>,
+    notify: Notify,
+    global_backlog: Arc<AtomicUsize>,
+}
+
+impl ClientMediaQueue {
+    fn new(global_backlog: Arc<AtomicUsize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(ClientMediaInner {
+                frames: VecDeque::with_capacity(MAX_CLIENT_MEDIA_QUEUE + 1),
+                rescued_audio_sr: 44100,
+                rescued_audio_pcm: Vec::new(),
+            }),
+            notify: Notify::new(),
+            global_backlog,
+        })
+    }
+
+    fn rescue_audio_locked(inner: &mut ClientMediaInner, sr: u32, pcm: &[i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        if sr != inner.rescued_audio_sr && !inner.rescued_audio_pcm.is_empty() {
+            inner.rescued_audio_pcm.clear();
+        }
+        inner.rescued_audio_sr = sr;
+        inner.rescued_audio_pcm.extend_from_slice(pcm);
+        if inner.rescued_audio_pcm.len() > MAX_RESCUED_AUDIO_SAMPLES {
+            let drop_n = inner.rescued_audio_pcm.len() - MAX_RESCUED_AUDIO_SAMPLES;
+            inner.rescued_audio_pcm.drain(..drop_n);
+        }
+    }
+
+    fn attach_rescued_audio(inner: &mut ClientMediaInner, msg: &mut HostToClient) {
+        if inner.rescued_audio_pcm.is_empty() {
+            return;
+        }
+        if let HostToClient::StreamMedia {
+            audio_sample_rate,
+            audio_pcm,
+            ..
+        } = msg
+        {
+            if *audio_sample_rate == inner.rescued_audio_sr || audio_pcm.is_empty() {
+                let mut combined = std::mem::take(&mut inner.rescued_audio_pcm);
+                combined.extend_from_slice(audio_pcm);
+                if combined.len() > MAX_RESCUED_AUDIO_SAMPLES {
+                    let drop_n = combined.len() - MAX_RESCUED_AUDIO_SAMPLES;
+                    combined.drain(..drop_n);
+                }
+                *audio_sample_rate = inner.rescued_audio_sr;
+                *audio_pcm = combined;
+            } else {
+                inner.rescued_audio_pcm.clear();
+            }
+        }
+    }
+
+    fn push_keyframe(&self, mut msg: HostToClient) {
+        let mut inner = self.inner.lock().unwrap();
+        let cleared = inner.frames.len();
+        while let Some(old) = inner.frames.pop_front() {
+            if let HostToClient::StreamMedia {
+                audio_sample_rate,
+                audio_pcm,
+                ..
+            } = old
+            {
+                Self::rescue_audio_locked(&mut inner, audio_sample_rate, &audio_pcm);
+            }
+        }
+        if cleared > 0 {
+            self.global_backlog.fetch_sub(cleared, Ordering::Relaxed);
+        }
+        Self::attach_rescued_audio(&mut inner, &mut msg);
+        inner.frames.push_back(msg);
+        self.global_backlog.fetch_add(1, Ordering::Relaxed);
+        drop(inner);
+        self.notify.notify_one();
+    }
+
+    /// Returns `true` if accepted, or `false` if congested (drops stale deltas & rescues audio).
+    fn push_delta(&self, mut msg: HostToClient) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.frames.len() >= MAX_CLIENT_MEDIA_QUEUE {
+            let cleared = inner.frames.len();
+            while let Some(old) = inner.frames.pop_front() {
+                if let HostToClient::StreamMedia {
+                    audio_sample_rate,
+                    audio_pcm,
+                    ..
+                } = old
+                {
+                    Self::rescue_audio_locked(&mut inner, audio_sample_rate, &audio_pcm);
+                }
+            }
+            if cleared > 0 {
+                self.global_backlog.fetch_sub(cleared, Ordering::Relaxed);
+            }
+            if let HostToClient::StreamMedia {
+                audio_sample_rate,
+                audio_pcm,
+                ..
+            } = msg
+            {
+                Self::rescue_audio_locked(&mut inner, audio_sample_rate, &audio_pcm);
+            }
+            return false;
+        }
+        Self::attach_rescued_audio(&mut inner, &mut msg);
+        inner.frames.push_back(msg);
+        self.global_backlog.fetch_add(1, Ordering::Relaxed);
+        drop(inner);
+        self.notify.notify_one();
+        true
+    }
+
+    fn rescue_audio(&self, sr: u32, pcm: &[i16]) {
+        if pcm.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        Self::rescue_audio_locked(&mut inner, sr, pcm);
+    }
+
+    fn pop(&self) -> Option<HostToClient> {
+        let mut inner = self.inner.lock().unwrap();
+        let item = inner.frames.pop_front();
+        if item.is_some() {
+            self.global_backlog.fetch_sub(1, Ordering::Relaxed);
+        }
+        item
+    }
+
+    fn clear_all(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        let cleared = inner.frames.len();
+        inner.frames.clear();
+        inner.rescued_audio_pcm.clear();
+        if cleared > 0 {
+            self.global_backlog.fetch_sub(cleared, Ordering::Relaxed);
+        }
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+impl Drop for ClientMediaQueue {
+    fn drop(&mut self) {
+        self.clear_all();
+    }
+}
 
 #[derive(Debug)]
 pub enum HostEvent {
@@ -109,7 +278,7 @@ struct ConnectedClient {
     udp_addr: SocketAddr,
     udp_confirmed: bool,
     tcp_tx: mpsc::UnboundedSender<HostToClient>,
-    media_tx: mpsc::Sender<HostToClient>,
+    media_q: Arc<ClientMediaQueue>,
     joined: bool,
     need_keyframe: bool,
     last_active: Instant,
@@ -127,6 +296,8 @@ struct SharedRoomState {
     max_rollback: u8,
     udp_port: u16,
     netplay_mode: NetplayMode,
+    media_backlog: Arc<AtomicUsize>,
+    last_kf_request: Instant,
     files: HashMap<String, HostedFileEntry>,
     file_specs: Vec<RequiredFileSpec>,
     clients: HashMap<u32, ConnectedClient>,
@@ -192,6 +363,8 @@ pub struct HostHandle {
     pub event_rx: std::sync::mpsc::Receiver<HostEvent>,
     pub control_port: u16,
     pub udp_port: u16,
+    /// Lock-free count of unsent StreamMedia frames across connected clients (for encoder backpressure)
+    pub media_backlog: Arc<AtomicUsize>,
     stop_tx: watch::Sender<bool>,
     discovery_stop: Option<watch::Sender<bool>>,
     shared_hosted_beacon: Option<Arc<Mutex<Option<RoomBeacon>>>>,
@@ -308,6 +481,7 @@ pub fn start_host(
         files_map.insert(entry.spec.file_id.clone(), entry);
     }
 
+    let media_backlog = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(Mutex::new(SharedRoomState {
         room_name: params.room_name.clone(),
         host_name: params.host_name.clone(),
@@ -320,6 +494,8 @@ pub fn start_host(
         max_rollback: params.max_rollback,
         udp_port: actual_udp_port,
         netplay_mode: params.netplay_mode,
+        media_backlog: Arc::clone(&media_backlog),
+        last_kf_request: Instant::now() - Duration::from_secs(1),
         files: files_map,
         file_specs,
         clients: HashMap::new(),
@@ -606,23 +782,30 @@ pub fn start_host(
                                         if !c.joined {
                                             continue;
                                         }
-                                        if c.need_keyframe && !is_keyframe {
+                                        if is_keyframe {
+                                            c.media_q.push_keyframe(msg.clone());
+                                            c.need_keyframe = false;
+                                        } else if c.need_keyframe {
+                                            if let HostToClient::StreamMedia {
+                                                audio_sample_rate: sr,
+                                                audio_pcm: ref pcm,
+                                                ..
+                                            } = msg
+                                            {
+                                                c.media_q.rescue_audio(sr, pcm);
+                                            }
                                             need_kf_signal = true;
-                                            continue;
+                                        } else if !c.media_q.push_delta(msg.clone()) {
+                                            c.need_keyframe = true;
+                                            need_kf_signal = true;
                                         }
-                                        match c.media_tx.try_send(msg.clone()) {
-                                            Ok(()) => {
-                                                if is_keyframe {
-                                                    c.need_keyframe = false;
-                                                }
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                                // Drop congested frame immediately (never stall Host!)
-                                                // and request a fresh keyframe on the very next frame.
-                                                c.need_keyframe = true;
-                                                need_kf_signal = true;
-                                            }
-                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                                    }
+                                    if need_kf_signal {
+                                        // Throttle keyframe requests to prevent keyframe storms during Wi-Fi spikes
+                                        if st.last_kf_request.elapsed() >= Duration::from_millis(200) {
+                                            st.last_kf_request = Instant::now();
+                                        } else {
+                                            need_kf_signal = false;
                                         }
                                     }
                                 }
@@ -708,6 +891,7 @@ pub fn start_host(
         event_rx,
         control_port: actual_control_port,
         udp_port: actual_udp_port,
+        media_backlog,
         stop_tx,
         discovery_stop,
         shared_hosted_beacon: shared_slot,
@@ -742,7 +926,10 @@ async fn handle_client_tcp(
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HostToClient>();
-    let (media_tx, mut media_rx) = mpsc::channel::<HostToClient>(2);
+    let media_q = {
+        let st = shared.lock().unwrap();
+        ClientMediaQueue::new(Arc::clone(&st.media_backlog))
+    };
     let join_res: Result<u32, String> = {
         let mut st = shared.lock().unwrap();
         let require_core = st.netplay_mode == NetplayMode::Rollback;
@@ -760,7 +947,7 @@ async fn handle_client_tcp(
                 udp_addr,
                 udp_confirmed: false,
                 tcp_tx: tx.clone(),
-                media_tx: media_tx.clone(),
+                media_q: Arc::clone(&media_q),
                 joined: false,
                 need_keyframe: true,
                 last_active: Instant::now(),
@@ -810,9 +997,22 @@ async fn handle_client_tcp(
         nickname: nickname.clone(),
     });
 
-    // Spawn prioritized writer task: control messages ALWAYS preempt media frames!
+    // Spawn prioritized writer task: control messages ALWAYS preempt media frames,
+    // and Keyframes always replace stale queued deltas!
+    let media_q_writer = Arc::clone(&media_q);
     let writer_task = tokio::spawn(async move {
         loop {
+            while let Ok(msg) = rx.try_recv() {
+                if write_framed(&mut writer, &msg).await.is_err() {
+                    return;
+                }
+            }
+            if let Some(msg) = media_q_writer.pop() {
+                if write_framed(&mut writer, &msg).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             tokio::select! {
                 biased;
                 ctl = rx.recv() => {
@@ -825,16 +1025,7 @@ async fn handle_client_tcp(
                         None => break,
                     }
                 }
-                media = media_rx.recv() => {
-                    match media {
-                        Some(msg) => {
-                            if write_framed(&mut writer, &msg).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
+                _ = media_q_writer.notified() => {}
             }
         }
     });
@@ -995,6 +1186,7 @@ async fn handle_client_tcp(
     }
 
     writer_task.abort();
+    media_q.clear_all();
 
     // Cleanup on disconnect
     let removed = {

@@ -27,6 +27,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,10 @@ struct StreamEncodeWorker {
 }
 
 impl StreamEncodeWorker {
-    fn start(cmd_tx: tokio::sync::mpsc::UnboundedSender<HostCommand>) -> Self {
+    fn start(
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<HostCommand>,
+        media_backlog: Arc<AtomicUsize>,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(StreamMailbox {
                 pending: None,
@@ -72,8 +76,25 @@ impl StreamEncodeWorker {
                 loop {
                     let (job, force_kf) = {
                         let mut guard = lock.lock().unwrap();
-                        while guard.pending.is_none() && !guard.shutdown {
-                            guard = cvar.wait(guard).unwrap();
+                        loop {
+                            if guard.shutdown {
+                                break;
+                            }
+                            if guard.pending.is_none() {
+                                guard = cvar.wait(guard).unwrap();
+                                continue;
+                            }
+                            // Smooth backpressure: if client TCP socket already has >=2 unsent frames,
+                            // hold off encoding the next delta for a few ms (latest frame + audio merges in
+                            // mailbox!) so prev_rgb565 stays 100% synced and ZERO keyframe storms occur!
+                            if !guard.force_keyframe && media_backlog.load(Ordering::Relaxed) >= 2 {
+                                let (g, _) = cvar
+                                    .wait_timeout(guard, Duration::from_millis(6))
+                                    .unwrap();
+                                guard = g;
+                                continue;
+                            }
+                            break;
                         }
                         if guard.shutdown {
                             break;
@@ -105,9 +126,10 @@ impl StreamEncodeWorker {
     }
 
     fn request_keyframe(&self) {
-        let (lock, _) = &*self.state;
+        let (lock, cvar) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
             guard.force_keyframe = true;
+            cvar.notify_one();
         }
     }
 
@@ -489,7 +511,10 @@ impl Engine {
                                 is_host: true,
                             }];
                             let stream_worker = if netplay_mode == NetplayMode::Stream {
-                                Some(StreamEncodeWorker::start(handle.cmd_tx.clone()))
+                                Some(StreamEncodeWorker::start(
+                                    handle.cmd_tx.clone(),
+                                    Arc::clone(&handle.media_backlog),
+                                ))
                             } else {
                                 None
                             };
@@ -736,6 +761,7 @@ impl Engine {
         let mut frame_seq = 0u64;
 
         if let AppScreen::PlayingStream(ref mut stream) = self.screen {
+            let mut decoded_latest_dim: Option<(usize, usize)> = None;
             while let Ok(ev) = stream.handle.event_rx.try_recv() {
                 match ev {
                     ClientEvent::StreamMedia {
@@ -755,20 +781,17 @@ impl Engine {
                             }
                             stream.audio_producer.push_i16_stereo(&audio_pcm);
                         }
-                        match stream.decoder.decode_to_argb(
+                        match stream.decoder.decode_frame(
                             width,
                             height,
                             is_keyframe,
                             &video_lz4,
-                            &mut stream.argb,
                         ) {
                             Ok(true) => {
-                                stream.frame_width = width as usize;
-                                stream.frame_height = height as usize;
+                                decoded_latest_dim = Some((width as usize, height as usize));
                                 if aspect_ratio > 0.3 {
                                     stream.aspect_ratio = aspect_ratio;
                                 }
-                                stream.frame_seq = stream.frame_seq.wrapping_add(1);
                                 stream.fps_window_frames += 1;
                             }
                             Ok(false) => {
@@ -805,6 +828,13 @@ impl Engine {
                     }
                     _ => {}
                 }
+            }
+            // Convert RGB565 -> ARGB only ONCE for the latest decoded frame in this burst!
+            if let Some((w, h)) = decoded_latest_dim {
+                stream.decoder.write_argb(&mut stream.argb);
+                stream.frame_width = w;
+                stream.frame_height = h;
+                stream.frame_seq = stream.frame_seq.wrapping_add(1);
             }
 
             // Advance hold-to-turbo at a steady 60Hz cadence (independent of high-frequency poll rate)
