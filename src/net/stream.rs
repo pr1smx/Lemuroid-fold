@@ -1,0 +1,649 @@
+use anyhow::{Result, anyhow};
+
+/// Maximum dimensions transmitted verbatim before 2x downscaling kicks in.
+/// Retro arcade / NES / SNES / GBA / MD / PS1 (256..448px) transmit pixel-perfect 1:1;
+/// HD cores like PPSSPP (960x544) scale down 2x to keep LAN bandwidth & CPU ultra-low.
+const MAX_NATIVE_WIDTH: usize = 640;
+const MAX_NATIVE_HEIGHT: usize = 480;
+/// Periodic keyframe interval (~1 second at 60 FPS) for instant recovery after drops.
+const KEYFRAME_INTERVAL: u32 = 60;
+/// Hard safety cap on decoded frame dimensions to prevent OOM on malformed packets.
+const MAX_STREAM_PIXELS: usize = 1280 * 720;
+
+#[derive(Debug, Clone)]
+pub struct EncodedVideo {
+    pub width: u16,
+    pub height: u16,
+    pub is_keyframe: bool,
+    pub data_lz4: Vec<u8>,
+}
+
+/// Pure-Rust LZ4 block compressor (no unsafe, zero external dependencies).
+/// Optimized for RGB565 + XOR delta buffers where long zero runs collapse in < 0.2ms.
+pub fn lz4_compress(src: &[u8]) -> Vec<u8> {
+    let n = src.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(n + (n / 255) + 16);
+    if n < 13 {
+        emit_last_literals(&mut out, src);
+        return out;
+    }
+
+    const HASH_LOG: usize = 12;
+    const HASH_SIZE: usize = 1 << HASH_LOG;
+    const MIN_MATCH: usize = 4;
+    const MFLIMIT: usize = 12;
+    const LAST_LITERALS: usize = 5;
+
+    let mut table = [0u32; HASH_SIZE];
+    let limit = n - MFLIMIT;
+    let match_limit = n - LAST_LITERALS;
+
+    let mut anchor = 0usize;
+    let mut ip = 0usize;
+
+    #[inline(always)]
+    fn read_u32(s: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]])
+    }
+
+    #[inline(always)]
+    fn hash4(val: u32) -> usize {
+        ((val.wrapping_mul(2654435761)) >> (32 - HASH_LOG)) as usize
+    }
+
+    table[hash4(read_u32(src, 0))] = 0;
+    ip += 1;
+
+    while ip < limit {
+        let mut step = 1usize;
+        let mut search_match_nb = 1usize << 6;
+        let mut found_ref = 0usize;
+        let mut matched = false;
+
+        while ip < limit {
+            let v = read_u32(src, ip);
+            let h = hash4(v);
+            let candidate = table[h] as usize;
+            table[h] = ip as u32;
+
+            if ip > candidate && ip - candidate <= 0xFFFF && read_u32(src, candidate) == v {
+                found_ref = candidate;
+                matched = true;
+                break;
+            }
+
+            ip += step;
+            search_match_nb += 1;
+            step = search_match_nb >> 6;
+        }
+
+        if !matched {
+            break;
+        }
+
+        // Extend match backward if possible
+        while ip > anchor && found_ref > 0 && src[ip - 1] == src[found_ref - 1] {
+            ip -= 1;
+            found_ref -= 1;
+        }
+
+        // Measure match length (at least MIN_MATCH = 4)
+        let offset = (ip - found_ref) as u16;
+        let mut m_ip = ip + MIN_MATCH;
+        let mut m_ref = found_ref + MIN_MATCH;
+        while m_ip + 8 <= match_limit
+            && src[m_ip..m_ip + 8] == src[m_ref..m_ref + 8]
+        {
+            m_ip += 8;
+            m_ref += 8;
+        }
+        while m_ip < match_limit && src[m_ip] == src[m_ref] {
+            m_ip += 1;
+            m_ref += 1;
+        }
+
+        let lit_len = ip - anchor;
+        let match_len = (m_ip - ip) - MIN_MATCH;
+
+        let token_lit = if lit_len >= 15 { 15u8 } else { lit_len as u8 };
+        let token_mat = if match_len >= 15 { 15u8 } else { match_len as u8 };
+        out.push((token_lit << 4) | token_mat);
+
+        if lit_len >= 15 {
+            let mut rem = lit_len - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(&src[anchor..ip]);
+        out.extend_from_slice(&offset.to_le_bytes());
+
+        if match_len >= 15 {
+            let mut rem = match_len - 15;
+            while rem >= 255 {
+                out.push(255);
+                rem -= 255;
+            }
+            out.push(rem as u8);
+        }
+
+        ip = m_ip;
+        anchor = ip;
+
+        if ip < limit {
+            table[hash4(read_u32(src, ip - 2))] = (ip - 2) as u32;
+        }
+    }
+
+    emit_last_literals(&mut out, &src[anchor..]);
+    out
+}
+
+#[inline]
+fn emit_last_literals(out: &mut Vec<u8>, lits: &[u8]) {
+    let lit_len = lits.len();
+    let token_lit = if lit_len >= 15 { 15u8 } else { lit_len as u8 };
+    out.push(token_lit << 4);
+    if lit_len >= 15 {
+        let mut rem = lit_len - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    out.extend_from_slice(lits);
+}
+
+/// Pure-Rust LZ4 block decompressor with strict bounds checking.
+pub fn lz4_decompress(src: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    if expected_len == 0 {
+        return Ok(());
+    }
+    if expected_len > MAX_STREAM_PIXELS * 2 {
+        return Err(anyhow!("LZ4 输出长度超限: {}", expected_len));
+    }
+    out.reserve(expected_len);
+
+    let mut ip = 0usize;
+    let n = src.len();
+
+    while ip < n {
+        let token = src[ip];
+        ip += 1;
+
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if ip >= n {
+                    return Err(anyhow!("LZ4 字面量长度截断"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                lit_len = lit_len.saturating_add(b);
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+
+        if ip + lit_len > n || out.len() + lit_len > expected_len {
+            return Err(anyhow!("LZ4 字面量越界"));
+        }
+        out.extend_from_slice(&src[ip..ip + lit_len]);
+        ip += lit_len;
+
+        if ip >= n {
+            break;
+        }
+
+        if ip + 2 > n {
+            return Err(anyhow!("LZ4 偏移量截断"));
+        }
+        let offset = u16::from_le_bytes([src[ip], src[ip + 1]]) as usize;
+        ip += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(anyhow!("LZ4 非法匹配偏移: {}", offset));
+        }
+
+        let mut match_len = ((token & 0x0F) as usize) + 4;
+        if (token & 0x0F) == 15 {
+            loop {
+                if ip >= n {
+                    return Err(anyhow!("LZ4 匹配长度截断"));
+                }
+                let b = src[ip] as usize;
+                ip += 1;
+                match_len = match_len.saturating_add(b);
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+
+        if out.len() + match_len > expected_len {
+            return Err(anyhow!("LZ4 匹配输出越界"));
+        }
+
+        let start = out.len() - offset;
+        if offset >= match_len {
+            // Fast non-overlapping copy
+            out.extend_from_within(start..start + match_len);
+        } else {
+            // Overlapping run-length pattern copy (very common for zero-delta spans)
+            for i in 0..match_len {
+                let b = out[start + i];
+                out.push(b);
+            }
+        }
+    }
+
+    if out.len() != expected_len {
+        return Err(anyhow!(
+            "LZ4 解压长度不匹配: 实际={} 期望={}",
+            out.len(),
+            expected_len
+        ));
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn argb_to_rgb565(px: i32) -> u16 {
+    let u = px as u32;
+    let r = (u >> 16) & 0xFF;
+    let g = (u >> 8) & 0xFF;
+    let b = u & 0xFF;
+    (((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)) as u16
+}
+
+#[inline(always)]
+fn rgba_to_rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16 & 0xF8) << 8) | ((g as u16 & 0xFC) << 3) | ((b as u16) >> 3)) as u16
+}
+
+#[inline(always)]
+fn rgb565_to_rgb888(c: u16) -> (u8, u8, u8) {
+    let r5 = ((c >> 11) & 0x1F) as u8;
+    let g6 = ((c >> 5) & 0x3F) as u8;
+    let b5 = (c & 0x1F) as u8;
+    (
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    )
+}
+
+#[inline(always)]
+fn compute_scale(width: usize, height: usize) -> (usize, usize, usize) {
+    let step = if width > MAX_NATIVE_WIDTH || height > MAX_NATIVE_HEIGHT {
+        2
+    } else {
+        1
+    };
+    let out_w = (width / step).max(1);
+    let out_h = (height / step).max(1);
+    (step, out_w, out_h)
+}
+
+/// Stateful host-side frame encoder: RGB565 conversion + XOR delta + LZ4 compression.
+#[derive(Default)]
+pub struct StreamEncoder {
+    prev_rgb565: Vec<u16>,
+    cur_rgb565: Vec<u16>,
+    raw_bytes: Vec<u8>,
+    prev_w: u16,
+    prev_h: u16,
+    frames_since_keyframe: u32,
+}
+
+impl StreamEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_rgb565.clear();
+        self.prev_w = 0;
+        self.prev_h = 0;
+        self.frames_since_keyframe = KEYFRAME_INTERVAL;
+    }
+
+    /// Encode an Android ARGB_8888 (`0xAARRGGBB` as `i32`) framebuffer.
+    pub fn encode_argb(
+        &mut self,
+        width: usize,
+        height: usize,
+        argb: &[i32],
+        force_keyframe: bool,
+    ) -> Option<EncodedVideo> {
+        if width == 0 || height == 0 || argb.len() < width * height {
+            return None;
+        }
+        let (step, out_w, out_h) = compute_scale(width, height);
+        let pixel_count = out_w * out_h;
+        if pixel_count == 0 || pixel_count > MAX_STREAM_PIXELS {
+            return None;
+        }
+
+        self.cur_rgb565.clear();
+        self.cur_rgb565.reserve(pixel_count);
+        if step == 1 {
+            for &px in &argb[..pixel_count] {
+                self.cur_rgb565.push(argb_to_rgb565(px));
+            }
+        } else {
+            for y in 0..out_h {
+                let row = (y * step) * width;
+                for x in 0..out_w {
+                    self.cur_rgb565.push(argb_to_rgb565(argb[row + x * step]));
+                }
+            }
+        }
+
+        Some(self.finish_encode(out_w as u16, out_h as u16, force_keyframe))
+    }
+
+    /// Encode a Desktop RGBA8 (`[r, g, b, a]` packed) framebuffer.
+    pub fn encode_rgba(
+        &mut self,
+        width: usize,
+        height: usize,
+        rgba: &[u8],
+        force_keyframe: bool,
+    ) -> Option<EncodedVideo> {
+        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+            return None;
+        }
+        let (step, out_w, out_h) = compute_scale(width, height);
+        let pixel_count = out_w * out_h;
+        if pixel_count == 0 || pixel_count > MAX_STREAM_PIXELS {
+            return None;
+        }
+
+        self.cur_rgb565.clear();
+        self.cur_rgb565.reserve(pixel_count);
+        if step == 1 {
+            for px in rgba[..pixel_count * 4].chunks_exact(4) {
+                self.cur_rgb565.push(rgba_to_rgb565(px[0], px[1], px[2]));
+            }
+        } else {
+            for y in 0..out_h {
+                let row = (y * step) * width;
+                for x in 0..out_w {
+                    let idx = (row + x * step) * 4;
+                    self.cur_rgb565
+                        .push(rgba_to_rgb565(rgba[idx], rgba[idx + 1], rgba[idx + 2]));
+                }
+            }
+        }
+
+        Some(self.finish_encode(out_w as u16, out_h as u16, force_keyframe))
+    }
+
+    fn finish_encode(&mut self, out_w: u16, out_h: u16, force_keyframe: bool) -> EncodedVideo {
+        let pixel_count = (out_w as usize) * (out_h as usize);
+        let is_keyframe = force_keyframe
+            || out_w != self.prev_w
+            || out_h != self.prev_h
+            || self.prev_rgb565.len() != pixel_count
+            || self.frames_since_keyframe >= KEYFRAME_INTERVAL;
+
+        self.raw_bytes.clear();
+        self.raw_bytes.reserve(pixel_count * 2);
+
+        if is_keyframe {
+            for &c in &self.cur_rgb565 {
+                self.raw_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            self.frames_since_keyframe = 0;
+        } else {
+            for (&cur, &prev) in self.cur_rgb565.iter().zip(self.prev_rgb565.iter()) {
+                self.raw_bytes.extend_from_slice(&(cur ^ prev).to_le_bytes());
+            }
+            self.frames_since_keyframe = self.frames_since_keyframe.saturating_add(1);
+        }
+
+        std::mem::swap(&mut self.prev_rgb565, &mut self.cur_rgb565);
+        self.prev_w = out_w;
+        self.prev_h = out_h;
+
+        let data_lz4 = lz4_compress(&self.raw_bytes);
+        EncodedVideo {
+            width: out_w,
+            height: out_h,
+            is_keyframe,
+            data_lz4,
+        }
+    }
+}
+
+/// Stateful client-side frame decoder: LZ4 decompress + XOR delta reconstruct -> ARGB/RGBA.
+#[derive(Default)]
+pub struct StreamDecoder {
+    prev_rgb565: Vec<u16>,
+    scratch_bytes: Vec<u8>,
+    width: u16,
+    height: u16,
+    has_keyframe: bool,
+}
+
+impl StreamDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_rgb565.clear();
+        self.width = 0;
+        self.height = 0;
+        self.has_keyframe = false;
+    }
+
+    fn decode_rgb565(
+        &mut self,
+        width: u16,
+        height: u16,
+        is_keyframe: bool,
+        data_lz4: &[u8],
+    ) -> Result<bool> {
+        let pixel_count = (width as usize) * (height as usize);
+        if pixel_count == 0 || pixel_count > MAX_STREAM_PIXELS {
+            return Err(anyhow!("非法的串流画面尺寸: {}x{}", width, height));
+        }
+
+        if !is_keyframe
+            && (!self.has_keyframe
+                || self.width != width
+                || self.height != height
+                || self.prev_rgb565.len() != pixel_count)
+        {
+            // Wait cleanly for the next keyframe rather than drawing corrupted delta pixels
+            return Ok(false);
+        }
+
+        lz4_decompress(data_lz4, pixel_count * 2, &mut self.scratch_bytes)?;
+
+        if is_keyframe {
+            self.prev_rgb565.clear();
+            self.prev_rgb565.reserve(pixel_count);
+            for chunk in self.scratch_bytes.chunks_exact(2) {
+                self.prev_rgb565
+                    .push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            self.width = width;
+            self.height = height;
+            self.has_keyframe = true;
+        } else {
+            for (dst, chunk) in self
+                .prev_rgb565
+                .iter_mut()
+                .zip(self.scratch_bytes.chunks_exact(2))
+            {
+                let delta = u16::from_le_bytes([chunk[0], chunk[1]]);
+                *dst ^= delta;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decode directly into an Android `Bitmap` ARGB_8888 (`0xAARRGGBB` as `i32`) buffer.
+    /// Returns `Ok(true)` if a valid frame was written, `Ok(false)` if waiting for a keyframe.
+    pub fn decode_to_argb(
+        &mut self,
+        width: u16,
+        height: u16,
+        is_keyframe: bool,
+        data_lz4: &[u8],
+        out_argb: &mut Vec<i32>,
+    ) -> Result<bool> {
+        if !self.decode_rgb565(width, height, is_keyframe, data_lz4)? {
+            return Ok(false);
+        }
+        out_argb.clear();
+        out_argb.reserve(self.prev_rgb565.len());
+        for &c in &self.prev_rgb565 {
+            let (r, g, b) = rgb565_to_rgb888(c);
+            let px = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+            out_argb.push(px as i32);
+        }
+        Ok(true)
+    }
+
+    /// Decode directly into a packed RGBA8 byte buffer (`[r, g, b, 255]`).
+    pub fn decode_to_rgba(
+        &mut self,
+        width: u16,
+        height: u16,
+        is_keyframe: bool,
+        data_lz4: &[u8],
+        out_rgba: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if !self.decode_rgb565(width, height, is_keyframe, data_lz4)? {
+            return Ok(false);
+        }
+        out_rgba.clear();
+        out_rgba.reserve(self.prev_rgb565.len() * 4);
+        for &c in &self.prev_rgb565 {
+            let (r, g, b) = rgb565_to_rgb888(c);
+            out_rgba.push(r);
+            out_rgba.push(g);
+            out_rgba.push(b);
+            out_rgba.push(255);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lz4_roundtrip_varied_patterns() {
+        let mut samples: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![42],
+            vec![1, 2, 3, 4, 5, 6, 7],
+            vec![0u8; 65536],
+            (0..40000).map(|i| ((i * 37) ^ (i >> 3)) as u8).collect(),
+        ];
+        // Realistic sparse XOR delta (90% zeros + sprite patches)
+        let mut sparse = vec![0u8; 448 * 224 * 2];
+        for i in (1000..1400).step_by(2) {
+            sparse[i] = (i & 0xFF) as u8;
+            sparse[i + 1] = ((i >> 4) & 0xFF) as u8;
+        }
+        samples.push(sparse);
+
+        let mut decoded = Vec::new();
+        for s in samples {
+            let comp = lz4_compress(&s);
+            lz4_decompress(&comp, s.len(), &mut decoded).unwrap();
+            assert_eq!(decoded, s);
+        }
+    }
+
+    #[test]
+    fn stream_encoder_decoder_keyframe_delta_and_resize() {
+        let mut enc = StreamEncoder::new();
+        let mut dec = StreamDecoder::new();
+
+        // Frame 1: 448x224 arcade frame (KOV / PGM native resolution)
+        let w = 448usize;
+        let h = 224usize;
+        let mut argb1 = vec![0xFF10_2030u32 as i32; w * h];
+        for y in 40..90 {
+            for x in 100..220 {
+                argb1[y * w + x] = 0xFFF8_A418u32 as i32;
+            }
+        }
+        let f1 = enc.encode_argb(w, h, &argb1, false).unwrap();
+        assert!(f1.is_keyframe);
+        assert_eq!((f1.width, f1.height), (448, 224));
+
+        // Frame 2: small sprite moved (delta should compress drastically!)
+        let mut argb2 = argb1.clone();
+        for y in 42..92 {
+            for x in 104..224 {
+                argb2[y * w + x] = 0xFF20_E848u32 as i32;
+            }
+        }
+        let f2 = enc.encode_argb(w, h, &argb2, false).unwrap();
+        assert!(!f2.is_keyframe);
+        assert!(
+            f2.data_lz4.len() < w * h / 4,
+            "Delta frame should compress tightly, got {} bytes",
+            f2.data_lz4.len()
+        );
+
+        // Delta before keyframe should safely wait (return Ok(false))
+        let mut out_argb = Vec::new();
+        assert!(!dec
+            .decode_to_argb(f2.width, f2.height, f2.is_keyframe, &f2.data_lz4, &mut out_argb)
+            .unwrap());
+
+        // Decode keyframe then delta
+        assert!(dec
+            .decode_to_argb(f1.width, f1.height, f1.is_keyframe, &f1.data_lz4, &mut out_argb)
+            .unwrap());
+        assert_eq!(out_argb.len(), w * h);
+        // Check a sprite pixel matches within RGB565 quantization
+        let p1 = out_argb[50 * w + 120] as u32;
+        assert_eq!(p1 >> 24, 0xFF);
+        assert!(((p1 >> 16) & 0xFF) >= 0xF0);
+
+        assert!(dec
+            .decode_to_argb(f2.width, f2.height, f2.is_keyframe, &f2.data_lz4, &mut out_argb)
+            .unwrap());
+        let p2 = out_argb[50 * w + 120] as u32;
+        assert!(((p2 >> 8) & 0xFF) >= 0xE0);
+
+        // Resolution change to 960x544 (PPSSPP) -> automatic 2x downscale + forced keyframe
+        let hd_rgba = vec![0x88u8; 960 * 544 * 4];
+        let f3 = enc.encode_rgba(960, 544, &hd_rgba, false).unwrap();
+        assert!(f3.is_keyframe);
+        assert_eq!((f3.width, f3.height), (480, 272));
+
+        let mut out_rgba = Vec::new();
+        assert!(dec
+            .decode_to_rgba(f3.width, f3.height, f3.is_keyframe, &f3.data_lz4, &mut out_rgba)
+            .unwrap());
+        assert_eq!(out_rgba.len(), 480 * 272 * 4);
+    }
+
+    #[test]
+    fn lz4_rejects_malformed_input() {
+        let mut out = Vec::new();
+        // Zero offset is invalid
+        let bad = [0x10u8, 0xAA, 0x00, 0x00];
+        assert!(lz4_decompress(&bad, 16, &mut out).is_err());
+    }
+}

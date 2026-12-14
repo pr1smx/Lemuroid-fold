@@ -1,4 +1,4 @@
-use crate::audio::player::AudioPlayer;
+use crate::audio::player::{AudioPlayer, AudioProducer};
 use crate::cheat::{CheatEntry, CheatManager};
 use crate::config::{AppConfig, GameNameDisplayMode, GameRecord, RuntimePaths};
 use crate::input::InputManager;
@@ -11,16 +11,157 @@ use crate::log_panel;
 use crate::net::client::{self, ClientCommand, ClientEvent, ClientHandle, DownloadProgress};
 use crate::net::discovery::{self, DiscoveredRoom, DiscoveryClient};
 use crate::net::host::{self, HostCommand, HostEvent, HostHandle, HostStartParams};
-use crate::net::protocol::{PlayerInfo, RoomBeacon, compress_state};
+use crate::net::protocol::{NetplayMode, PlayerInfo, RoomBeacon, compress_state};
 use crate::net::rollback::RollbackEngine;
 use crate::net::rom_sync;
+use crate::net::stream::{StreamDecoder, StreamEncoder};
 use crate::video::fonts;
 use egui::{Color32, ColorImage, Key, RichText, TextureHandle, TextureOptions, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+struct RawDesktopStreamFrame {
+    frame: u64,
+    width: usize,
+    height: usize,
+    aspect_ratio: f32,
+    rgba: Vec<u8>,
+    audio_sample_rate: u32,
+    audio_pcm: Vec<i16>,
+}
+
+struct DesktopStreamMailbox {
+    pending: Option<RawDesktopStreamFrame>,
+    force_keyframe: bool,
+    shutdown: bool,
+}
+
+struct DesktopStreamEncodeWorker {
+    state: Arc<(Mutex<DesktopStreamMailbox>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DesktopStreamEncodeWorker {
+    fn start(cmd_tx: tokio::sync::mpsc::UnboundedSender<HostCommand>) -> Self {
+        let state = Arc::new((
+            Mutex::new(DesktopStreamMailbox {
+                pending: None,
+                force_keyframe: true,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let thread = std::thread::Builder::new()
+            .name("lanretro-desktop-stream-enc".into())
+            .spawn(move || {
+                let mut encoder = StreamEncoder::new();
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let (job, force_kf) = {
+                        let mut guard = lock.lock().unwrap();
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        let kf = guard.force_keyframe;
+                        guard.force_keyframe = false;
+                        (guard.pending.take(), kf)
+                    };
+                    if let Some(raw) = job {
+                        if let Some(encoded) =
+                            encoder.encode_rgba(raw.width, raw.height, &raw.rgba, force_kf)
+                        {
+                            let _ = cmd_tx.send(HostCommand::BroadcastStreamMedia {
+                                frame: raw.frame,
+                                width: encoded.width,
+                                height: encoded.height,
+                                aspect_ratio: raw.aspect_ratio,
+                                is_keyframe: encoded.is_keyframe,
+                                video_lz4: encoded.data_lz4,
+                                audio_sample_rate: raw.audio_sample_rate,
+                                audio_pcm: raw.audio_pcm,
+                            });
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { state, thread }
+    }
+
+    fn request_keyframe(&self) {
+        let (lock, _) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.force_keyframe = true;
+        }
+    }
+
+    fn submit(
+        &self,
+        frame: u64,
+        width: usize,
+        height: usize,
+        aspect_ratio: f32,
+        pixels: &[Color32],
+        audio_sample_rate: u32,
+        audio_pcm: Vec<i16>,
+    ) {
+        let mut rgba = Vec::with_capacity(pixels.len() * 4);
+        for c in pixels {
+            rgba.extend_from_slice(&c.to_array());
+        }
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            let mut merged_audio = if let Some(prev) = guard.pending.take() {
+                if prev.audio_sample_rate == audio_sample_rate
+                    && prev.audio_pcm.len() + audio_pcm.len() <= 9600
+                {
+                    let mut a = prev.audio_pcm;
+                    a.extend_from_slice(&audio_pcm);
+                    a
+                } else {
+                    audio_pcm
+                }
+            } else {
+                audio_pcm
+            };
+            if merged_audio.len() > 9600 {
+                let drop_n = merged_audio.len() - 9600;
+                merged_audio.drain(..drop_n);
+            }
+            guard.pending = Some(RawDesktopStreamFrame {
+                frame,
+                width,
+                height,
+                aspect_ratio,
+                rgba,
+                audio_sample_rate,
+                audio_pcm: merged_audio,
+            });
+            cvar.notify_one();
+        }
+    }
+}
+
+impl Drop for DesktopStreamEncodeWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut guard) = lock.lock() {
+            guard.shutdown = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
 
 const TAB_FAVORITES: &str = "__favorites__";
 const TAB_RECENT: &str = "__recent__";
@@ -60,7 +201,13 @@ enum SessionMode {
     Solo,
     Host {
         handle: HostHandle,
+        netplay_mode: NetplayMode,
         rollback: RollbackEngine,
+        stream_inputs: [u16; MAX_PLAYERS],
+        stream_local_seat: Option<usize>,
+        stream_has_clients: bool,
+        stream_frame: u64,
+        stream_worker: Option<DesktopStreamEncodeWorker>,
         players: Vec<PlayerInfo>,
         room_name: String,
     },
@@ -75,6 +222,38 @@ enum SessionMode {
         pending_cheats: BTreeMap<u64, Vec<CheatEntry>>,
         last_resync_req: Instant,
     },
+}
+
+struct ActiveStreamClient {
+    handle: ClientHandle,
+    _audio: Option<AudioPlayer>,
+    audio_producer: Option<AudioProducer>,
+    client_id: u32,
+    room_name: String,
+    host_name: String,
+    title: String,
+    core_id: String,
+    max_players: u8,
+    local_seat: Option<usize>,
+    players: Vec<PlayerInfo>,
+    ping_ms: u32,
+    decoder: StreamDecoder,
+    rgba_buf: Vec<u8>,
+    aspect_ratio: f32,
+    texture: Option<TextureHandle>,
+    pause_menu_open: bool,
+    pause_tab: PauseTab,
+    show_hud: bool,
+    hud_expanded: bool,
+    last_sent_mask: u16,
+    last_input_sent: Instant,
+    last_turbo_tick: Instant,
+    fps_window_start: Instant,
+    fps_window_frames: u32,
+    measured_fps: f32,
+    bitrate_bytes_window: usize,
+    measured_kbps: u32,
+    last_keyframe_req: Instant,
 }
 
 struct ActiveGame {
@@ -113,6 +292,7 @@ enum AppScreen {
     Lobby,
     Connecting(ConnectingState),
     Playing(Box<ActiveGame>),
+    PlayingStream(Box<ActiveStreamClient>),
 }
 
 pub struct LanRetroApp {
@@ -380,7 +560,14 @@ impl LanRetroApp {
 
         let mode = if host_lan {
             let eff_paths = self.effective_paths();
-            match rom_sync::collect_required_files(&rom_path, &core_id, &eff_paths) {
+            let netplay_mode = self.config.netplay_mode;
+            let files_res = if netplay_mode == NetplayMode::Stream {
+                let rel = eff_paths.relative_rom_path(&rom_path).unwrap_or_default();
+                Ok((rel, Vec::new()))
+            } else {
+                rom_sync::collect_required_files(&rom_path, &core_id, &eff_paths)
+            };
+            match files_res {
                 Ok((primary_rel, hosted_files)) => {
                     let room_name = if self.config.room_name.trim().is_empty() {
                         format!("{} 的房间", self.config.nickname)
@@ -404,6 +591,7 @@ impl LanRetroApp {
                         max_players,
                         input_delay: eff_delay,
                         max_rollback: self.config.max_rollback_frames,
+                        netplay_mode,
                         hosted_files,
                         shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
                     };
@@ -417,18 +605,33 @@ impl LanRetroApp {
                                 ping_ms: 0,
                                 is_host: true,
                             }];
+                            let stream_worker = if netplay_mode == NetplayMode::Stream {
+                                Some(DesktopStreamEncodeWorker::start(handle.cmd_tx.clone()))
+                            } else {
+                                None
+                            };
                             self.push_toast(
-                                format!("局域网房间已创建 (TCP :{})，好友可直接发现加入！", port),
+                                format!(
+                                    "局域网房间已创建 [{}] (TCP :{})，好友可直接发现加入！",
+                                    netplay_mode.label(),
+                                    port
+                                ),
                                 false,
                             );
                             SessionMode::Host {
                                 handle,
+                                netplay_mode,
                                 rollback: RollbackEngine::new(
                                     true,
                                     eff_delay,
                                     self.config.max_rollback_frames,
                                     Some(0),
                                 ),
+                                stream_inputs: [0; MAX_PLAYERS],
+                                stream_local_seat: Some(0),
+                                stream_has_clients: false,
+                                stream_frame: 0,
+                                stream_worker,
                                 players,
                                 room_name,
                             }
@@ -483,10 +686,12 @@ impl LanRetroApp {
             AppScreen::Playing(game) => match game.mode {
                 SessionMode::Host {
                     handle,
+                    netplay_mode,
+                    stream_worker,
                     players,
                     room_name,
                     ..
-                } => Some((handle, players, room_name)),
+                } => Some((handle, netplay_mode, stream_worker, players, room_name)),
                 _ => None,
             },
             other => {
@@ -495,7 +700,7 @@ impl LanRetroApp {
             }
         };
 
-        let Some((handle, players, room_name)) = existing_host else {
+        let Some((handle, netplay_mode, stream_worker, players, room_name)) = existing_host else {
             self.launch_local_game(new_rom_path, new_core_id, false);
             return;
         };
@@ -537,7 +742,13 @@ impl LanRetroApp {
         }
 
         let eff_paths = self.effective_paths();
-        match rom_sync::collect_required_files(&new_rom_path, &new_core_id, &eff_paths) {
+        let files_res = if netplay_mode == NetplayMode::Stream {
+            let rel = eff_paths.relative_rom_path(&new_rom_path).unwrap_or_default();
+            Ok((rel, Vec::new()))
+        } else {
+            rom_sync::collect_required_files(&new_rom_path, &new_core_id, &eff_paths)
+        };
+        match files_res {
             Ok((primary_rel, hosted_files)) => {
                 let _ = handle.cmd_tx.send(HostCommand::ChangeGame {
                     core_id: new_core_id.clone(),
@@ -557,6 +768,13 @@ impl LanRetroApp {
             .find(|p| p.is_host)
             .and_then(|p| p.seat)
             .map(|s| s as usize);
+        let has_remote = players.iter().any(|p| !p.is_host);
+        if netplay_mode == NetplayMode::Stream {
+            core.set_stream_audio_capture(has_remote);
+            if let Some(w) = stream_worker.as_ref() {
+                w.request_keyframe();
+            }
+        }
 
         self.record_game_played(&new_rom_path, &title, &new_core_id);
 
@@ -571,12 +789,18 @@ impl LanRetroApp {
             cheats,
             mode: SessionMode::Host {
                 handle,
+                netplay_mode,
                 rollback: RollbackEngine::new(
                     true,
                     self.config.input_delay_frames,
                     self.config.max_rollback_frames,
                     host_seat,
                 ),
+                stream_inputs: [0; MAX_PLAYERS],
+                stream_local_seat: host_seat,
+                stream_has_clients: has_remote,
+                stream_frame: 0,
+                stream_worker,
                 players,
                 room_name,
             },
@@ -631,6 +855,10 @@ impl LanRetroApp {
                 }
                 drop(game); // Explicitly drops LibretroCore + AudioPlayer
             }
+            AppScreen::PlayingStream(stream) => {
+                stream.handle.leave(reason);
+                drop(stream);
+            }
         }
         self.capturing_button = None;
     }
@@ -664,6 +892,7 @@ impl LanRetroApp {
                         max_players,
                         input_delay,
                         max_rollback,
+                        netplay_mode,
                         frame,
                         raw_state,
                         cheats,
@@ -675,6 +904,57 @@ impl LanRetroApp {
                             AppScreen::Connecting(c) => c.handle,
                             _ => unreachable!(),
                         };
+
+                        if netplay_mode == NetplayMode::Stream {
+                            let (audio, audio_producer) = match AudioPlayer::start(self.config.volume) {
+                                Ok((p, prod)) => (Some(p), Some(prod)),
+                                Err(_) => (None, None),
+                            };
+                            let seat_str = assigned_seat
+                                .map(|s| format!("{}P", s + 1))
+                                .unwrap_or_else(|| "观战".into());
+                            self.push_toast(
+                                format!(
+                                    "⚡ 已极速接入串流房间「{}」({} | 座位: {}) — 零回滚零不同步！",
+                                    room_name, game_title, seat_str
+                                ),
+                                false,
+                            );
+                            transition = Some(AppScreen::PlayingStream(Box::new(
+                                ActiveStreamClient {
+                                    handle,
+                                    _audio: audio,
+                                    audio_producer,
+                                    client_id,
+                                    room_name,
+                                    host_name,
+                                    title: game_title,
+                                    core_id,
+                                    max_players,
+                                    local_seat: assigned_seat.map(|s| s as usize),
+                                    players,
+                                    ping_ms: 0,
+                                    decoder: StreamDecoder::new(),
+                                    rgba_buf: Vec::new(),
+                                    aspect_ratio: 4.0 / 3.0,
+                                    texture: None,
+                                    pause_menu_open: false,
+                                    pause_tab: PauseTab::General,
+                                    show_hud: true,
+                                    hud_expanded: false,
+                                    last_sent_mask: 0,
+                                    last_input_sent: Instant::now() - Duration::from_secs(1),
+                                    last_turbo_tick: Instant::now(),
+                                    fps_window_start: Instant::now(),
+                                    fps_window_frames: 0,
+                                    measured_fps: 0.0,
+                                    bitrate_bytes_window: 0,
+                                    measured_kbps: 0,
+                                    last_keyframe_req: Instant::now() - Duration::from_secs(1),
+                                },
+                            )));
+                            break;
+                        }
 
                         // Refresh local games list because we may have just downloaded a new ROM!
                         let roms_dir = self.active_roms_dir();
@@ -796,40 +1076,69 @@ impl LanRetroApp {
                 SessionMode::Solo => {}
                 SessionMode::Host {
                     handle,
+                    netplay_mode,
                     rollback,
+                    stream_inputs,
+                    stream_local_seat,
+                    stream_has_clients,
+                    stream_frame,
+                    stream_worker,
                     players,
                     ..
                 } => {
                     while let Ok(ev) = handle.event_rx.try_recv() {
                         match ev {
                             HostEvent::ClientConnected { nickname, .. } => {
-                                toasts_to_add.push((format!("{} 正在同步游戏文件...", nickname), false));
+                                if *netplay_mode == NetplayMode::Stream {
+                                    toasts_to_add.push((format!("⚡ {} 正在接入极速串流...", nickname), false));
+                                } else {
+                                    toasts_to_add.push((format!("{} 正在同步游戏文件...", nickname), false));
+                                }
                             }
                             HostEvent::ClientRequestJoinSnapshot {
                                 client_id,
                                 nickname,
                                 desired_seat,
                             } => {
-                                let (compressed, crc) = match game.core.serialize_state() {
-                                    Ok(raw) => {
-                                        let crc = crc32fast::hash(&raw);
-                                        let comp = compress_state(&raw).unwrap_or_default();
-                                        (comp, crc)
+                                if *netplay_mode == NetplayMode::Stream {
+                                    let _ = handle.cmd_tx.send(HostCommand::SendJoinSnapshot {
+                                        client_id,
+                                        assigned_seat: desired_seat,
+                                        frame: *stream_frame,
+                                        compressed_state: Vec::new(),
+                                        state_crc32: 0,
+                                        cheats: game.cheats.entries.clone(),
+                                    });
+                                    if let Some(w) = stream_worker.as_ref() {
+                                        w.request_keyframe();
                                     }
-                                    Err(_) => (Vec::new(), 0),
-                                };
-                                let _ = handle.cmd_tx.send(HostCommand::SendJoinSnapshot {
-                                    client_id,
-                                    assigned_seat: desired_seat,
-                                    frame: rollback.current_frame,
-                                    compressed_state: compressed,
-                                    state_crc32: crc,
-                                    cheats: game.cheats.entries.clone(),
-                                });
-                                toasts_to_add.push((format!("{} 已加入战场！", nickname), false));
+                                    toasts_to_add.push((format!("⚡ {} 已加入极速串流！", nickname), false));
+                                } else {
+                                    let (compressed, crc) = match game.core.serialize_state() {
+                                        Ok(raw) => {
+                                            let crc = crc32fast::hash(&raw);
+                                            let comp = compress_state(&raw).unwrap_or_default();
+                                            (comp, crc)
+                                        }
+                                        Err(_) => (Vec::new(), 0),
+                                    };
+                                    let _ = handle.cmd_tx.send(HostCommand::SendJoinSnapshot {
+                                        client_id,
+                                        assigned_seat: desired_seat,
+                                        frame: rollback.current_frame,
+                                        compressed_state: compressed,
+                                        state_crc32: crc,
+                                        cheats: game.cheats.entries.clone(),
+                                    });
+                                    toasts_to_add.push((format!("{} 已加入战场！", nickname), false));
+                                }
                             }
                             HostEvent::ClientRequestResync { client_id } => {
-                                if let Ok(raw) = game.core.serialize_state() {
+                                if *netplay_mode == NetplayMode::Stream {
+                                    if let Some(w) = stream_worker.as_ref() {
+                                        w.request_keyframe();
+                                    }
+                                } else if let Ok(raw) = game.core.serialize_state() {
                                     let crc = crc32fast::hash(&raw);
                                     if let Ok(comp) = compress_state(&raw) {
                                         let _ = handle.cmd_tx.send(HostCommand::SendResyncSnapshot {
@@ -844,10 +1153,23 @@ impl LanRetroApp {
                             HostEvent::ClientSeatChanged { old_seat, .. } => {
                                 if let Some(s) = old_seat {
                                     rollback.clear_seat(s as usize);
+                                    if (s as usize) < MAX_PLAYERS {
+                                        stream_inputs[s as usize] = 0;
+                                    }
                                 }
                             }
                             HostEvent::ClientInputs { seat, inputs } => {
                                 rollback.ingest_client_inputs(seat, &inputs);
+                            }
+                            HostEvent::StreamClientInput { seat, mask } => {
+                                if seat < MAX_PLAYERS {
+                                    stream_inputs[seat] = mask;
+                                }
+                            }
+                            HostEvent::StreamClientNeedsKeyframe => {
+                                if let Some(w) = stream_worker.as_ref() {
+                                    w.request_keyframe();
+                                }
                             }
                             HostEvent::ClientDisconnected {
                                 nickname,
@@ -857,6 +1179,9 @@ impl LanRetroApp {
                             } => {
                                 if let Some(s) = freed_seat {
                                     rollback.clear_seat(s as usize);
+                                    if (s as usize) < MAX_PLAYERS {
+                                        stream_inputs[s as usize] = 0;
+                                    }
                                 }
                                 toasts_to_add.push((
                                     format!("{} 已离开 ({})，座位已自动释放", nickname, reason),
@@ -873,9 +1198,20 @@ impl LanRetroApp {
                                     }
                                     if p.is_host {
                                         rollback.local_seat = p.seat.map(|s| s as usize);
+                                        *stream_local_seat = p.seat.map(|s| s as usize);
                                     }
                                 }
-                                rollback.has_remote_players = new_players.iter().any(|p| !p.is_host);
+                                for s in 0..MAX_PLAYERS {
+                                    if !occ[s] {
+                                        stream_inputs[s] = 0;
+                                    }
+                                }
+                                let has_remote = new_players.iter().any(|p| !p.is_host);
+                                rollback.has_remote_players = has_remote;
+                                *stream_has_clients = has_remote;
+                                if *netplay_mode == NetplayMode::Stream {
+                                    game.core.set_stream_audio_capture(has_remote);
+                                }
                                 rollback.active_player_count = new_players.iter().filter(|p| p.seat.is_some()).count().max(1);
                                 rollback.set_occupied_seats(occ);
                                 *players = new_players;
@@ -948,6 +1284,7 @@ impl LanRetroApp {
                             ClientEvent::GameChanging {
                                 core_id,
                                 game_title,
+                                ..
                             } => {
                                 client_game_changing = Some((core_id, game_title));
                                 break;
@@ -978,7 +1315,11 @@ impl LanRetroApp {
                 // displays stay 100% locked together without stutter bursts!
                 let is_solo_like = match &game.mode {
                     SessionMode::Solo => true,
-                    SessionMode::Host { rollback, .. } => !rollback.has_remote_players,
+                    SessionMode::Host {
+                        netplay_mode,
+                        rollback,
+                        ..
+                    } => *netplay_mode == NetplayMode::Stream || !rollback.has_remote_players,
                     SessionMode::Client { .. } => false,
                 };
                 let is_standard_60hz_tick = is_solo_like
@@ -1049,18 +1390,56 @@ impl LanRetroApp {
                             game.core.run_frame(inputs, false);
                         }
                         SessionMode::Host {
-                            handle, rollback, ..
+                            handle,
+                            netplay_mode,
+                            rollback,
+                            stream_inputs,
+                            stream_local_seat,
+                            stream_has_clients,
+                            stream_frame,
+                            stream_worker,
+                            ..
                         } => {
-                            rollback.record_local_input(local_mask);
-                            let outcome = rollback.step_frame(&mut game.core);
-                            if rollback.has_remote_players {
-                                let state_check = outcome.state_crc.map(|c| (outcome.frame, c));
-                                let (latest_frame, frames, sc) = rollback.build_host_bundle(state_check);
-                                let _ = handle.cmd_tx.send(HostCommand::BroadcastFrameBundle {
-                                    latest_frame,
-                                    frames,
-                                    state_check: sc,
-                                });
+                            if *netplay_mode == NetplayMode::Stream {
+                                let mut inputs = *stream_inputs;
+                                if let Some(s) = *stream_local_seat {
+                                    if s < MAX_PLAYERS {
+                                        inputs[s] = local_mask;
+                                    }
+                                }
+                                game.core.run_frame(inputs, false);
+                                *stream_frame = stream_frame.wrapping_add(1);
+                                if *stream_has_clients {
+                                    let (sr, pcm) = game.core.take_captured_audio();
+                                    if let (Some(worker), Some(fb)) =
+                                        (stream_worker.as_ref(), game.core.frame_buffer())
+                                    {
+                                        if fb.width > 0 && fb.height > 0 {
+                                            worker.submit(
+                                                *stream_frame,
+                                                fb.width,
+                                                fb.height,
+                                                game.core.aspect_ratio(),
+                                                &fb.pixels,
+                                                sr,
+                                                pcm,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                rollback.record_local_input(local_mask);
+                                let outcome = rollback.step_frame(&mut game.core);
+                                if rollback.has_remote_players {
+                                    let state_check = outcome.state_crc.map(|c| (outcome.frame, c));
+                                    let (latest_frame, frames, sc) =
+                                        rollback.build_host_bundle(state_check);
+                                    let _ = handle.cmd_tx.send(HostCommand::BroadcastFrameBundle {
+                                        latest_frame,
+                                        frames,
+                                        state_check: sc,
+                                    });
+                                }
                             }
                         }
                         SessionMode::Client {
@@ -1168,6 +1547,158 @@ impl LanRetroApp {
             self.push_toast(reason, true);
         }
     }
+
+    fn step_stream_client(&mut self, ctx: &egui::Context) {
+        let mut disconnect_reason: Option<String> = None;
+        let mut client_game_changing: Option<String> = None;
+
+        if let AppScreen::PlayingStream(ref mut st) = self.screen {
+            let mut decoded_dim: Option<(usize, usize)> = None;
+            while let Ok(ev) = st.handle.event_rx.try_recv() {
+                match ev {
+                    ClientEvent::StreamMedia {
+                        width,
+                        height,
+                        aspect_ratio,
+                        is_keyframe,
+                        video_lz4,
+                        audio_sample_rate,
+                        audio_pcm,
+                        ..
+                    } => {
+                        st.bitrate_bytes_window += video_lz4.len() + audio_pcm.len() * 2;
+                        if !audio_pcm.is_empty() {
+                            if let Some(ref mut prod) = st.audio_producer {
+                                if (8000..=192000).contains(&audio_sample_rate) {
+                                    prod.set_source_sample_rate(audio_sample_rate as f64);
+                                }
+                                prod.push_i16_stereo(&audio_pcm);
+                            }
+                        }
+                        match st.decoder.decode_to_rgba(
+                            width,
+                            height,
+                            is_keyframe,
+                            &video_lz4,
+                            &mut st.rgba_buf,
+                        ) {
+                            Ok(true) => {
+                                if aspect_ratio > 0.3 {
+                                    st.aspect_ratio = aspect_ratio;
+                                }
+                                decoded_dim = Some((width as usize, height as usize));
+                                st.fps_window_frames += 1;
+                            }
+                            Ok(false) => {
+                                if st.last_keyframe_req.elapsed() > Duration::from_millis(500) {
+                                    st.last_keyframe_req = Instant::now();
+                                    let _ = st.handle.cmd_tx.send(ClientCommand::RequestResync(0));
+                                }
+                            }
+                            Err(_) => {
+                                st.decoder.reset();
+                                if st.last_keyframe_req.elapsed() > Duration::from_millis(500) {
+                                    st.last_keyframe_req = Instant::now();
+                                    let _ = st.handle.cmd_tx.send(ClientCommand::RequestResync(0));
+                                }
+                            }
+                        }
+                    }
+                    ClientEvent::PlayersUpdated(new_players) => {
+                        for p in &new_players {
+                            if p.client_id == st.client_id {
+                                st.local_seat = p.seat.map(|s| s as usize);
+                            }
+                        }
+                        st.players = new_players;
+                    }
+                    ClientEvent::PingUpdated(rtt) => st.ping_ms = rtt,
+                    ClientEvent::GameChanging { game_title, .. } => {
+                        client_game_changing = Some(game_title);
+                        break;
+                    }
+                    ClientEvent::Disconnected(reason) => {
+                        disconnect_reason = Some(reason);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some((w, h)) = decoded_dim {
+                if st.rgba_buf.len() >= w * h * 4 {
+                    let img = ColorImage::from_rgba_unmultiplied([w, h], &st.rgba_buf[..w * h * 4]);
+                    let tex_opts = if self.config.pixel_sharp {
+                        TextureOptions::NEAREST
+                    } else {
+                        TextureOptions::LINEAR
+                    };
+                    match &mut st.texture {
+                        Some(handle) => handle.set(img, tex_opts),
+                        None => {
+                            st.texture = Some(ctx.load_texture("stream_fb", img, tex_opts));
+                        }
+                    }
+                }
+            }
+
+            let bindings = self.config.keymaps.bindings_for(Some(&st.core_id)).clone();
+            let raw_mask = if st.pause_menu_open {
+                self.input.reset_turbo();
+                0
+            } else {
+                self.input.sample_local(ctx, &bindings)
+            };
+            let local_mask = if st.last_turbo_tick.elapsed() >= Duration::from_micros(16_667) {
+                st.last_turbo_tick = Instant::now();
+                self.input
+                    .apply_turbo(raw_mask, &bindings, Some(&st.core_id), 60.0)
+            } else if raw_mask == 0 {
+                self.input.reset_turbo();
+                0
+            } else {
+                raw_mask
+            };
+
+            if let Some(seat) = st.local_seat {
+                if local_mask != st.last_sent_mask
+                    || st.last_input_sent.elapsed() >= Duration::from_millis(60)
+                {
+                    st.last_sent_mask = local_mask;
+                    st.last_input_sent = Instant::now();
+                    let _ = st.handle.cmd_tx.send(ClientCommand::SendStreamInput {
+                        client_id: st.client_id,
+                        seat: seat as u8,
+                        mask: local_mask,
+                    });
+                }
+            }
+
+            let el = st.fps_window_start.elapsed().as_secs_f32();
+            if el >= 0.5 {
+                st.measured_fps = st.fps_window_frames as f32 / el;
+                st.measured_kbps = ((st.bitrate_bytes_window as f32 * 8.0 / 1000.0) / el) as u32;
+                st.fps_window_frames = 0;
+                st.bitrate_bytes_window = 0;
+                st.fps_window_start = Instant::now();
+            }
+        }
+
+        if let Some(new_title) = client_game_changing {
+            let taken = std::mem::replace(&mut self.screen, AppScreen::Lobby);
+            if let AppScreen::PlayingStream(st) = taken {
+                self.screen = AppScreen::Connecting(ConnectingState {
+                    handle: st.handle,
+                    room_label: st.room_name,
+                    status_text: format!("主机已切换游戏至「{}」，正在接入串流...", new_title),
+                    progress: None,
+                });
+            }
+        } else if let Some(reason) = disconnect_reason {
+            self.leave_current_game("主机断开");
+            self.push_toast(reason, true);
+        }
+    }
 }
 
 impl eframe::App for LanRetroApp {
@@ -1187,8 +1718,14 @@ impl eframe::App for LanRetroApp {
             self.toggle_fullscreen(ctx);
         }
         if toggle_pause {
-            if let AppScreen::Playing(ref mut game) = self.screen {
-                game.pause_menu_open = !game.pause_menu_open;
+            match self.screen {
+                AppScreen::Playing(ref mut game) => {
+                    game.pause_menu_open = !game.pause_menu_open;
+                }
+                AppScreen::PlayingStream(ref mut st) => {
+                    st.pause_menu_open = !st.pause_menu_open;
+                }
+                _ => {}
             }
         }
 
@@ -1231,6 +1768,10 @@ impl eframe::App for LanRetroApp {
                 self.step_active_game(ctx);
                 ctx.request_repaint();
             }
+            AppScreen::PlayingStream(_) => {
+                self.step_stream_client(ctx);
+                ctx.request_repaint();
+            }
         }
 
         // Prune expired toasts
@@ -1245,6 +1786,7 @@ impl eframe::App for LanRetroApp {
             AppScreen::Lobby => self.render_lobby(ctx),
             AppScreen::Connecting(_) => self.render_connecting(ctx),
             AppScreen::Playing(_) => self.render_playing(ctx),
+            AppScreen::PlayingStream(_) => self.render_playing_stream(ctx),
         }
 
         self.render_toasts(ctx);
@@ -1428,6 +1970,11 @@ impl LanRetroApp {
                                     RichText::new(format!("  [{} / {} 人]", b.player_count, b.max_players))
                                         .color(Color32::from_rgb(120, 230, 140)),
                                 );
+                                let (mode_txt, mode_col) = match b.netplay_mode {
+                                    NetplayMode::Stream => ("⚡ 极速串流", Color32::from_rgb(90, 225, 255)),
+                                    NetplayMode::Rollback => ("🔄 回滚同步", Color32::from_rgb(255, 195, 90)),
+                                };
+                                ui.label(RichText::new(format!("  {}", mode_txt)).color(mode_col));
                             });
                             ui.label(format!(
                                 "游戏: {}   |   核心: {}   |   主机: {} ({}:{})",
@@ -1745,9 +2292,24 @@ impl LanRetroApp {
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.label("输入延迟帧:");
-                        ui.add(egui::Slider::new(&mut self.config.input_delay_frames, 0..=6));
+                        ui.label("联机模式:");
+                        ui.selectable_value(
+                            &mut self.config.netplay_mode,
+                            NetplayMode::Stream,
+                            "⚡ 极速串流(推荐)",
+                        );
+                        ui.selectable_value(
+                            &mut self.config.netplay_mode,
+                            NetplayMode::Rollback,
+                            "🔄 回滚同步",
+                        );
                     });
+                    if self.config.netplay_mode == NetplayMode::Rollback {
+                        ui.horizontal(|ui| {
+                            ui.label("输入延迟帧:");
+                            ui.add(egui::Slider::new(&mut self.config.input_delay_frames, 0..=6));
+                        });
+                    }
 
                     ui.add_space(14.0);
                     let btn_w = (ui.available_width() - 8.0).max(200.0);
@@ -2353,6 +2915,23 @@ impl LanRetroApp {
                     )
                     .changed();
                 ui.horizontal(|ui| {
+                    ui.label("默认联机模式:");
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.config.netplay_mode,
+                            NetplayMode::Stream,
+                            "⚡ 极速串流 (推荐)",
+                        )
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut self.config.netplay_mode,
+                            NetplayMode::Rollback,
+                            "🔄 回滚同步",
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
                     ui.label("音量:");
                     changed |= ui.add(egui::Slider::new(&mut self.config.volume, 0.0..=1.0)).changed();
                 });
@@ -2511,12 +3090,25 @@ impl LanRetroApp {
                         ],
                     ),
                     SessionMode::Host {
-                        rollback, players, ..
+                        netplay_mode,
+                        rollback,
+                        stream_local_seat,
+                        players,
+                        ..
                     } => {
-                        let seat = rollback
-                            .local_seat
+                        let seat_opt = if *netplay_mode == NetplayMode::Stream {
+                            *stream_local_seat
+                        } else {
+                            rollback.local_seat
+                        };
+                        let seat = seat_opt
                             .map(|s| format!("{}P", s + 1))
                             .unwrap_or_else(|| "观战".into());
+                        let tag = if *netplay_mode == NetplayMode::Stream {
+                            "⚡串流"
+                        } else {
+                            "回滚"
+                        };
                         let p_list: Vec<String> = players
                             .iter()
                             .map(|p| {
@@ -2529,14 +3121,20 @@ impl LanRetroApp {
                             })
                             .collect();
                         (
-                            seat.clone(),
+                            format!("{}·{}", seat, tag),
                             Color32::from_rgb(80, 225, 145),
                             vec![
-                                format!("主机 {} · {}/{}人", seat, players.len(), game.max_players),
+                                format!(
+                                    "主机 {} · {}/{}人 · {}",
+                                    seat,
+                                    players.len(),
+                                    game.max_players,
+                                    netplay_mode.label()
+                                ),
                                 format!("游戏: {}", game.title),
                                 format!(
-                                    "帧率: {:.0} FPS ({:.1}ms)   核心: {}   回滚: {}",
-                                    game.measured_fps, game.last_core_ms, game.core_id, rollback.rollback_count
+                                    "帧率: {:.0} FPS ({:.1}ms)   核心: {}",
+                                    game.measured_fps, game.last_core_ms, game.core_id
                                 ),
                                 format!("玩家: {}", p_list.join(" / ")),
                                 "ESC 菜单 · F11 全屏 · 点击收回".to_string(),
@@ -3037,6 +3635,252 @@ impl LanRetroApp {
         if let Some((rom_path, core_id)) = switch_game_req {
             self.host_switch_game(rom_path, core_id);
         } else if want_leave {
+            self.leave_current_game("主动退出");
+        }
+    }
+
+    fn render_playing_stream(&mut self, ctx: &egui::Context) {
+        let mut want_leave = false;
+        let mut want_toggle_fs = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                if let AppScreen::PlayingStream(ref st) = self.screen {
+                    let avail = ui.available_size();
+                    if let Some(ref tex) = st.texture {
+                        let aspect = if self.config.keep_aspect_ratio {
+                            st.aspect_ratio.clamp(0.4, 3.0)
+                        } else {
+                            (avail.x / avail.y.max(1.0)).max(0.1)
+                        };
+                        let mut draw_w = avail.x;
+                        let mut draw_h = draw_w / aspect;
+                        if draw_h > avail.y {
+                            draw_h = avail.y;
+                            draw_w = draw_h * aspect;
+                        }
+                        let pos = ui.min_rect().center() - Vec2::new(draw_w * 0.5, draw_h * 0.5);
+                        let rect = egui::Rect::from_min_size(pos, Vec2::new(draw_w, draw_h));
+                        ui.painter().image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("⚡ 极速串流已连接，正在等待主机首帧画面...")
+                                    .color(Color32::from_rgb(120, 225, 255)),
+                            );
+                        });
+                    }
+                }
+            });
+
+        if let AppScreen::PlayingStream(ref mut st) = self.screen {
+            if st.show_hud && !st.pause_menu_open {
+                let seat = st
+                    .local_seat
+                    .map(|s| format!("{}P", s + 1))
+                    .unwrap_or_else(|| "观战".into());
+                let dot_color = if st.ping_ms < 30 {
+                    Color32::from_rgb(80, 225, 145)
+                } else if st.ping_ms < 80 {
+                    Color32::from_rgb(255, 195, 70)
+                } else {
+                    Color32::from_rgb(245, 95, 115)
+                };
+                let p_list: Vec<String> = st
+                    .players
+                    .iter()
+                    .map(|p| {
+                        let ps = p.seat.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观".into());
+                        format!("{} {}", ps, p.nickname)
+                    })
+                    .collect();
+                let short_label = format!("⚡{} · {}ms", seat, st.ping_ms);
+                let detail_lines = vec![
+                    format!(
+                        "⚡极速串流 {} · {}人 · 延迟 {}ms",
+                        seat,
+                        st.players.len(),
+                        st.ping_ms
+                    ),
+                    format!("游戏: {}  (主机: {})", st.title, st.host_name),
+                    format!("接收: {:.0} FPS   码率: {} kbps", st.measured_fps, st.measured_kbps),
+                    format!("玩家: {}", p_list.join(" / ")),
+                    "ESC 菜单 · F11 全屏 · 点击收回".to_string(),
+                ];
+
+                let expanded = st.hud_expanded;
+                let mut toggle_clicked = false;
+                egui::Area::new(egui::Id::new("stream_netplay_hud"))
+                    .fixed_pos(egui::pos2(10.0, 8.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        let frame = if expanded {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(12, 16, 28, 195))
+                                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(108, 92, 231, 170)))
+                                .corner_radius(8.0)
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                        } else {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(12, 16, 28, 145))
+                                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 45)))
+                                .corner_radius(10.0)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                        };
+                        let resp = frame.show(ui, |ui| {
+                            if !expanded {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(RichText::new("●").size(10.0).color(dot_color));
+                                    ui.label(
+                                        RichText::new(&short_label)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(235, 242, 255)),
+                                    );
+                                });
+                            } else {
+                                ui.set_max_width(360.0);
+                                for (idx, line) in detail_lines.iter().enumerate() {
+                                    let (sz, col) = if idx == 0 {
+                                        (13.0, dot_color)
+                                    } else if idx + 1 == detail_lines.len() {
+                                        (11.0, Color32::from_rgb(155, 168, 200))
+                                    } else {
+                                        (12.0, Color32::from_rgb(225, 234, 255))
+                                    };
+                                    let mut rt = RichText::new(line).size(sz).color(col);
+                                    if idx == 0 {
+                                        rt = rt.strong();
+                                    }
+                                    ui.label(rt);
+                                }
+                            }
+                        });
+                        let click_resp = ui.interact(
+                            resp.response.rect,
+                            egui::Id::new("stream_netplay_hud_toggle"),
+                            egui::Sense::click(),
+                        );
+                        if click_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if click_resp.clicked() {
+                            toggle_clicked = true;
+                        }
+                    });
+                if toggle_clicked {
+                    st.hud_expanded = !st.hud_expanded;
+                }
+            }
+        }
+
+        let pause_open = matches!(&self.screen, AppScreen::PlayingStream(st) if st.pause_menu_open);
+        if pause_open {
+            let mut keymap_active = false;
+            let mut active_core_id_copy = String::new();
+            egui::Window::new("⚡ 极速串流菜单 (按 ESC 返回游戏)")
+                .collapsible(false)
+                .resizable(true)
+                .default_width(680.0)
+                .default_height(440.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let AppScreen::PlayingStream(ref mut st) = self.screen {
+                        active_core_id_copy = st.core_id.clone();
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut st.pause_tab, PauseTab::General, "⚡ 常规");
+                            ui.selectable_value(&mut st.pause_tab, PauseTab::Players, "👥 玩家/座位");
+                            ui.selectable_value(&mut st.pause_tab, PauseTab::Keymap, "⌨ 改键");
+                        });
+                        ui.separator();
+
+                        match st.pause_tab {
+                            PauseTab::General => {
+                                ui.label(
+                                    RichText::new(format!("{}  (房间: {})", st.title, st.room_name))
+                                        .size(16.0)
+                                        .strong(),
+                                );
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("▶ 继续游戏 (ESC)").clicked() {
+                                        st.pause_menu_open = false;
+                                    }
+                                    if ui.button("🖥 切换全屏 (F11)").clicked() {
+                                        want_toggle_fs = true;
+                                    }
+                                    if ui.button("🔄 刷新关键帧").clicked() {
+                                        let _ = st.handle.cmd_tx.send(ClientCommand::RequestResync(0));
+                                    }
+                                    if ui
+                                        .button(RichText::new("🚪 退出房间").color(Color32::from_rgb(255, 110, 110)))
+                                        .clicked()
+                                    {
+                                        want_leave = true;
+                                    }
+                                });
+                                ui.add_space(10.0);
+                                if ui
+                                    .add(egui::Slider::new(&mut self.config.volume, 0.0..=1.0).text("音量"))
+                                    .changed()
+                                {
+                                    if let Some(ref audio) = st._audio {
+                                        audio.set_volume(self.config.volume);
+                                    }
+                                }
+                                ui.checkbox(&mut self.config.keep_aspect_ratio, "保持原始宽高比");
+                                ui.checkbox(&mut self.config.pixel_sharp, "像素锐利渲染");
+                                ui.checkbox(&mut st.show_hud, "显示左上角状态徽章");
+                            }
+                            PauseTab::Players => {
+                                ui.label("切换控制座位（即刻生效）：");
+                                ui.horizontal(|ui| {
+                                    for s in 0..st.max_players.min(MAX_PLAYERS as u8) {
+                                        let selected = st.local_seat == Some(s as usize);
+                                        if ui.selectable_label(selected, format!("{}P", s + 1)).clicked() {
+                                            let _ = st.handle.cmd_tx.send(ClientCommand::RequestSeatChange(Some(s)));
+                                        }
+                                    }
+                                    if ui.selectable_label(st.local_seat.is_none(), "👁 观战").clicked() {
+                                        let _ = st.handle.cmd_tx.send(ClientCommand::RequestSeatChange(None));
+                                    }
+                                });
+                                ui.separator();
+                                for p in &st.players {
+                                    let ps = p.seat.map(|s| format!("{}P", s + 1)).unwrap_or_else(|| "观战".into());
+                                    ui.label(format!(
+                                        "{}  |  {}  {}",
+                                        ps,
+                                        p.nickname,
+                                        if p.is_host { "(主机)" } else { "" }
+                                    ));
+                                }
+                            }
+                            PauseTab::Keymap => {
+                                keymap_active = true;
+                            }
+                            _ => {
+                                st.pause_tab = PauseTab::General;
+                            }
+                        }
+                    }
+                    if keymap_active {
+                        self.ui_keymap_panel(ui, Some(active_core_id_copy.as_str()));
+                    }
+                });
+        }
+
+        if want_toggle_fs {
+            self.toggle_fullscreen(ctx);
+        }
+        if want_leave {
             self.leave_current_game("主动退出");
         }
     }

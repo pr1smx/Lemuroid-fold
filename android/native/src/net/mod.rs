@@ -10,3 +10,5 @@ pub mod protocol;
 pub mod rollback;
 #[path = "../../../../src/net/rom_sync.rs"]
 pub mod rom_sync;
+#[path = "../../../../src/net/stream.rs"]
+pub mod stream;

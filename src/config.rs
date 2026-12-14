@@ -1,4 +1,5 @@
 use crate::input::keymap::KeymapStore;
+use crate::net::protocol::NetplayMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,8 @@ pub struct AppConfig {
     pub netplay_udp_port: u16,
     pub input_delay_frames: u8,
     pub max_rollback_frames: u8,
+    #[serde(default)]
+    pub netplay_mode: NetplayMode,
     pub volume: f32,
     pub keep_aspect_ratio: bool,
     pub pixel_sharp: bool,
@@ -113,6 +116,7 @@ impl Default for AppConfig {
             netplay_udp_port: DEFAULT_NETPLAY_UDP_PORT,
             input_delay_frames: 1,
             max_rollback_frames: 8,
+            netplay_mode: NetplayMode::Stream,
             volume: 0.85,
             keep_aspect_ratio: true,
             pixel_sharp: true,

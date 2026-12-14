@@ -1,3 +1,4 @@
+use crate::net::protocol::NetplayMode;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -46,6 +47,8 @@ pub struct AndroidAppConfig {
     #[serde(default)]
     pub name_display_mode: GameNameDisplayMode,
     #[serde(default)]
+    pub netplay_mode: NetplayMode,
+    #[serde(default)]
     pub favorites: Vec<GameRecord>,
     #[serde(default)]
     pub recent_games: Vec<GameRecord>,
@@ -58,6 +61,7 @@ impl Default for AndroidAppConfig {
             room_name: "手机街机房".to_string(),
             custom_rom_dir: None,
             name_display_mode: GameNameDisplayMode::Both,
+            netplay_mode: NetplayMode::Stream,
             favorites: Vec::new(),
             recent_games: Vec::new(),
         }

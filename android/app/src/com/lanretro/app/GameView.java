@@ -11,6 +11,7 @@ import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Process;
 import android.util.SparseIntArray;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -84,6 +85,8 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private final RectF hudHitRect = new RectF();
     private volatile boolean resyncing = false;
     private float resyncSpinDeg = 0f;
+    private volatile boolean uiDirty = true;
+    private volatile int renderFps = 0;
 
     // Layout & controller config
     private volatile int layoutMode = LAYOUT_AUTO;
@@ -380,20 +383,24 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (aspect > 0.3f && aspect < 4.0f) {
             this.aspectRatio = aspect;
         }
+        this.uiDirty = true;
     }
 
     public void setHudExpanded(boolean expanded) {
         this.hudExpanded = expanded;
+        this.uiDirty = true;
     }
 
     public void setResyncing(boolean active) {
         this.resyncing = active;
+        this.uiDirty = true;
     }
 
     public void setTurboConfig(boolean enabled, int mask, int intervalMs) {
         this.turboEnabled = enabled;
         this.turboMask = mask;
         this.turboIntervalMs = intervalMs;
+        this.uiDirty = true;
     }
 
     private volatile boolean hardwareCanvasSupported = (Build.VERSION.SDK_INT >= 23);
@@ -409,6 +416,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         this.overlayAlpha = clampedAlpha;
         if (changed) {
             layoutControls(getWidth(), getHeight());
+            this.uiDirty = true;
         }
     }
 
@@ -438,22 +446,37 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         layoutControls(w, h);
+        uiDirty = true;
     }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
         layoutControls(getWidth(), getHeight());
+        uiDirty = true;
         startLoop();
     }
 
     @Override
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         layoutControls(width, height);
+        uiDirty = true;
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         stopLoop();
+    }
+
+    private float queryDisplayRefreshHz() {
+        try {
+            Display d = getDisplay();
+            if (d != null) {
+                float hz = d.getRefreshRate();
+                if (hz >= 24f && hz <= 240f) return hz;
+            }
+        } catch (Throwable ignored) {
+        }
+        return 60f;
     }
 
     @Override
@@ -467,15 +490,26 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         long framePeriodNs = 16_666_667L;
         long nextDeadlineNs = System.nanoTime();
         int periodPollCounter = 0;
+        boolean streamClient = false;
+        float displayHz = queryDisplayRefreshHz();
+        long fpsWinStartNs = System.nanoTime();
+        int fpsWinDraws = 0;
+        lastFrameSeq = -1;
+        uiDirty = true;
 
         while (running) {
-            // Query exact core frame period (e.g. 16.896ms for Neo Geo 59.1856Hz, 16.900ms for PGM 59.17Hz,
-            // 16.667ms for 60Hz) so 120Hz foldables and 60Hz phones advance in 100% lockstep!
+            long iterStartNs = System.nanoTime();
+
+            // Query exact core frame period & display refresh rate periodically
             if (periodPollCounter <= 0) {
-                long queried = NativeBridge.nativeGetTargetFrameTimeNs();
-                if (queried >= 8_000_000L && queried <= 42_000_000L) {
-                    framePeriodNs = queried;
+                streamClient = NativeBridge.nativeIsStreamClient();
+                if (!streamClient) {
+                    long queried = NativeBridge.nativeGetTargetFrameTimeNs();
+                    if (queried >= 8_000_000L && queried <= 42_000_000L) {
+                        framePeriodNs = queried;
+                    }
                 }
+                displayHz = queryDisplayRefreshHz();
                 periodPollCounter = 30;
             } else {
                 periodPollCounter--;
@@ -484,6 +518,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             int combinedInput = (touchInputMask | hwKeyMask | hwAxisMask) & 0xFFFF;
             int activeTurbo = turboEnabled ? turboMask : 0;
 
+            boolean hasNewFrame = false;
             long seq = NativeBridge.nativeStepFrame(combinedInput, activeTurbo, turboIntervalMs);
             if (seq != 0 && seq != lastFrameSeq) {
                 int packed = NativeBridge.nativeCopyFrameArgb(pixelBuf);
@@ -503,49 +538,84 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                         }
                         frameBitmap.setPixels(pixelBuf, 0, w, 0, 0, w, h);
                         lastFrameSeq = seq;
+                        hasNewFrame = true;
                     }
                 }
             }
 
-            SurfaceHolder holder = getHolder();
-            if (holder.getSurface() != null && holder.getSurface().isValid()) {
-                Canvas canvas = null;
-                try {
-                    // GPU-accelerated HWUI canvas (5-10x faster than CPU software lockCanvas on 1080p/2K screens!)
-                    if (hardwareCanvasSupported) {
-                        try {
-                            canvas = holder.lockHardwareCanvas();
-                        } catch (Throwable hwErr) {
-                            hardwareCanvasSupported = false;
+            boolean shouldDraw = hasNewFrame || uiDirty || resyncing;
+            boolean posted = false;
+            if (shouldDraw) {
+                SurfaceHolder holder = getHolder();
+                if (holder.getSurface() != null && holder.getSurface().isValid()) {
+                    Canvas canvas = null;
+                    try {
+                        // GPU-accelerated HWUI canvas (5-10x faster than CPU software lockCanvas on 1080p/2K screens!)
+                        if (hardwareCanvasSupported) {
+                            try {
+                                canvas = holder.lockHardwareCanvas();
+                            } catch (Throwable hwErr) {
+                                hardwareCanvasSupported = false;
+                                canvas = holder.lockCanvas();
+                            }
+                        } else {
                             canvas = holder.lockCanvas();
                         }
-                    } else {
-                        canvas = holder.lockCanvas();
-                    }
-                    if (canvas != null) {
-                        drawScene(canvas);
-                    }
-                } catch (Throwable ignored) {
-                } finally {
-                    if (canvas != null) {
-                        try {
-                            holder.unlockCanvasAndPost(canvas);
-                        } catch (Throwable ignored) {
+                        if (canvas != null) {
+                            drawScene(canvas);
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (canvas != null) {
+                            try {
+                                holder.unlockCanvasAndPost(canvas);
+                                posted = true;
+                                uiDirty = false;
+                            } catch (Throwable ignored) {
+                            }
                         }
                     }
                 }
             }
 
-            // Monotonic deadline pacing: eliminates 66Hz runaway on 120Hz displays and jitter accumulation
-            nextDeadlineNs += framePeriodNs;
+            // Track REAL display-presented game FPS (never inflated by multi-step catch-up!)
+            if (hasNewFrame && posted) {
+                fpsWinDraws++;
+            }
             long nowNs = System.nanoTime();
-            long remainingNs = nextDeadlineNs - nowNs;
-            if (remainingNs > 500_000L) {
-                // Sleep/park cleanly until ~0.4ms before deadline
-                LockSupport.parkNanos(remainingNs - 400_000L);
-            } else if (remainingNs < -framePeriodNs * 3L) {
-                // If stalled (e.g. app paused or heavy load), re-anchor cleanly without burst catch-up
+            long winElapsedNs = nowNs - fpsWinStartNs;
+            if (winElapsedNs >= 500_000_000L) {
+                renderFps = Math.round((fpsWinDraws * 1_000_000_000f) / winElapsedNs);
+                fpsWinDraws = 0;
+                fpsWinStartNs = nowNs;
+            }
+
+            if (streamClient) {
+                // Stream client: wake up every ~2ms to present incoming Host frames with <3ms jitter
+                // and forward touch input immediately without waiting a full 16.7ms frame!
+                if (!posted) {
+                    LockSupport.parkNanos(2_000_000L);
+                }
                 nextDeadlineNs = nowNs;
+            } else if (displayHz <= 65.0f) {
+                // 60Hz displays (Samsung / Xiaomi / Redmi): unlockCanvasAndPost() ALREADY blocks on
+                // hardware VSync (~16.67ms). Adding LockSupport.parkNanos AFTER VSync caused missed
+                // VSync windows -> 30Hz visible slow motion! Let hardware VSync pace cleanly.
+                long iterNs = nowNs - iterStartNs;
+                if (!posted && iterNs < 3_000_000L) {
+                    LockSupport.parkNanos(2_500_000L);
+                }
+                nextDeadlineNs = nowNs;
+            } else {
+                // High-refresh displays (90Hz/120Hz foldables like OPPO Find N):
+                // Monotonic deadline pacing prevents 120Hz runaway and keeps exact 59.17~60Hz lockstep!
+                nextDeadlineNs += framePeriodNs;
+                long remainingNs = nextDeadlineNs - nowNs;
+                if (remainingNs > 500_000L) {
+                    LockSupport.parkNanos(remainingNs - 400_000L);
+                } else if (remainingNs < -framePeriodNs * 3L) {
+                    nextDeadlineNs = nowNs;
+                }
             }
         }
     }
@@ -742,6 +812,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             for (String ln : rawLines) {
                 if (ln != null && !ln.trim().isEmpty()) lines.add(ln.trim());
             }
+            lines.add("真实渲染: " + renderFps + " FPS  (" + Math.round(queryDisplayRefreshHz()) + "Hz 屏)");
             lines.add("点击此处收回");
 
             float maxTextW = maxCardW - padX * 2f;
@@ -830,9 +901,12 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             if (tx >= hudHitRect.left - pad && tx <= hudHitRect.right + pad
                     && ty >= hudHitRect.top - pad && ty <= hudHitRect.bottom + pad) {
                 hudExpanded = !hudExpanded;
+                uiDirty = true;
                 return true;
             }
         }
+
+        uiDirty = true;
 
         if (!resolvedShowControls) return super.onTouchEvent(event);
 

@@ -40,6 +40,11 @@ pub enum HostEvent {
         seat: usize,
         inputs: Vec<(u64, u16)>,
     },
+    StreamClientInput {
+        seat: usize,
+        mask: u16,
+    },
+    StreamClientNeedsKeyframe,
     ClientDisconnected {
         client_id: u32,
         nickname: String,
@@ -71,6 +76,16 @@ pub enum HostCommand {
         frames: Vec<(u64, [u16; MAX_PLAYERS])>,
         state_check: Option<(u64, u32)>,
     },
+    BroadcastStreamMedia {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        video_lz4: Vec<u8>,
+        audio_sample_rate: u32,
+        audio_pcm: Vec<i16>,
+    },
     BroadcastCheats {
         apply_at_frame: u64,
         cheats: Vec<CheatEntry>,
@@ -94,6 +109,9 @@ struct ConnectedClient {
     udp_addr: SocketAddr,
     udp_confirmed: bool,
     tcp_tx: mpsc::UnboundedSender<HostToClient>,
+    media_tx: mpsc::Sender<HostToClient>,
+    joined: bool,
+    need_keyframe: bool,
     last_active: Instant,
 }
 
@@ -108,6 +126,7 @@ struct SharedRoomState {
     input_delay: u8,
     max_rollback: u8,
     udp_port: u16,
+    netplay_mode: NetplayMode,
     files: HashMap<String, HostedFileEntry>,
     file_specs: Vec<RequiredFileSpec>,
     clients: HashMap<u32, ConnectedClient>,
@@ -219,6 +238,7 @@ pub struct HostStartParams {
     pub max_players: u8,
     pub input_delay: u8,
     pub max_rollback: u8,
+    pub netplay_mode: NetplayMode,
     pub hosted_files: Vec<HostedFileEntry>,
     pub shared_hosted_beacon: Option<Arc<Mutex<Option<RoomBeacon>>>>,
 }
@@ -299,6 +319,7 @@ pub fn start_host(
         input_delay: params.input_delay,
         max_rollback: params.max_rollback,
         udp_port: actual_udp_port,
+        netplay_mode: params.netplay_mode,
         files: files_map,
         file_specs,
         clients: HashMap::new(),
@@ -318,6 +339,7 @@ pub fn start_host(
         player_count: 1,
         max_players: params.max_players,
         current_frame: 0,
+        netplay_mode: params.netplay_mode,
     };
 
     let beacon = Arc::new(Mutex::new(initial_beacon.clone()));
@@ -356,24 +378,46 @@ pub fn start_host(
                     }
                     recv = udp_rx_sock.recv_from(&mut buf) => {
                         if let Ok((n, src)) = recv {
-                            if let Ok(UdpNetplayPacket::ClientInput { client_id, seat, inputs, .. }) = bincode::deserialize(&buf[..n]) {
-                                let valid_seat = {
-                                    let mut st = shared_udp.lock().unwrap();
-                                    if let Some(c) = st.clients.get_mut(&client_id) {
-                                        c.last_active = Instant::now();
-                                        c.udp_addr = src;
-                                        c.udp_confirmed = true;
-                                        if c.seat == Some(seat) { Some(seat as usize) } else { None }
-                                    } else {
-                                        None
+                            match bincode::deserialize::<UdpNetplayPacket>(&buf[..n]) {
+                                Ok(UdpNetplayPacket::ClientInput { client_id, seat, inputs, .. }) => {
+                                    let valid_seat = {
+                                        let mut st = shared_udp.lock().unwrap();
+                                        if let Some(c) = st.clients.get_mut(&client_id) {
+                                            c.last_active = Instant::now();
+                                            c.udp_addr = src;
+                                            c.udp_confirmed = true;
+                                            if c.seat == Some(seat) { Some(seat as usize) } else { None }
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(seat_idx) = valid_seat {
+                                        let _ = event_tx_udp.send(HostEvent::ClientInputs {
+                                            seat: seat_idx,
+                                            inputs,
+                                        });
                                     }
-                                };
-                                if let Some(seat_idx) = valid_seat {
-                                    let _ = event_tx_udp.send(HostEvent::ClientInputs {
-                                        seat: seat_idx,
-                                        inputs,
-                                    });
                                 }
+                                Ok(UdpNetplayPacket::StreamInput { client_id, seat, mask }) => {
+                                    let valid_seat = {
+                                        let mut st = shared_udp.lock().unwrap();
+                                        if let Some(c) = st.clients.get_mut(&client_id) {
+                                            c.last_active = Instant::now();
+                                            c.udp_addr = src;
+                                            c.udp_confirmed = true;
+                                            if c.seat == Some(seat) { Some(seat as usize) } else { None }
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(seat_idx) = valid_seat {
+                                        let _ = event_tx_udp.send(HostEvent::StreamClientInput {
+                                            seat: seat_idx,
+                                            mask,
+                                        });
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -452,11 +496,14 @@ pub fn start_host(
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             HostCommand::SendJoinSnapshot { client_id, assigned_seat, frame, compressed_state, state_crc32, cheats } => {
-                                let players_and_tx = {
+                                let (seat, players, target_tx, is_stream) = {
                                     let mut st = shared_main.lock().unwrap();
                                     let seat = st.allocate_seat(assigned_seat, client_id);
+                                    let is_stream = st.netplay_mode == NetplayMode::Stream;
                                     if let Some(c) = st.clients.get_mut(&client_id) {
                                         c.seat = seat;
+                                        c.joined = true;
+                                        c.need_keyframe = true;
                                     }
                                     let players = st.player_list();
                                     let target_tx = st.clients.get(&client_id).map(|c| c.tcp_tx.clone());
@@ -465,9 +512,8 @@ pub fn start_host(
                                         sync_slot(&b);
                                     }
                                     st.broadcast_tcp(HostToClient::PlayersUpdated { players: players.clone() });
-                                    (seat, players, target_tx)
+                                    (seat, players, target_tx, is_stream)
                                 };
-                                let (seat, players, target_tx) = players_and_tx;
                                 let _ = event_tx_main.send(HostEvent::PlayersChanged(players.clone()));
                                 if let Some(tx) = target_tx {
                                     let _ = tx.send(HostToClient::JoinSnapshot {
@@ -478,6 +524,9 @@ pub fn start_host(
                                         cheats,
                                         players,
                                     });
+                                }
+                                if is_stream {
+                                    let _ = event_tx_main.send(HostEvent::StreamClientNeedsKeyframe);
                                 }
                             }
                             HostCommand::SendResyncSnapshot { client_id, frame, compressed_state, state_crc32 } => {
@@ -526,6 +575,61 @@ pub fn start_host(
                                     }
                                 }
                             }
+                            HostCommand::BroadcastStreamMedia {
+                                frame,
+                                width,
+                                height,
+                                aspect_ratio,
+                                is_keyframe,
+                                video_lz4,
+                                audio_sample_rate,
+                                audio_pcm,
+                            } => {
+                                if let Ok(mut b) = beacon_main.lock() {
+                                    b.current_frame = frame;
+                                    sync_slot(&b);
+                                }
+                                let msg = HostToClient::StreamMedia {
+                                    frame,
+                                    width,
+                                    height,
+                                    aspect_ratio,
+                                    is_keyframe,
+                                    video_lz4,
+                                    audio_sample_rate,
+                                    audio_pcm,
+                                };
+                                let mut need_kf_signal = false;
+                                {
+                                    let mut st = shared_main.lock().unwrap();
+                                    for c in st.clients.values_mut() {
+                                        if !c.joined {
+                                            continue;
+                                        }
+                                        if c.need_keyframe && !is_keyframe {
+                                            need_kf_signal = true;
+                                            continue;
+                                        }
+                                        match c.media_tx.try_send(msg.clone()) {
+                                            Ok(()) => {
+                                                if is_keyframe {
+                                                    c.need_keyframe = false;
+                                                }
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                                // Drop congested frame immediately (never stall Host!)
+                                                // and request a fresh keyframe on the very next frame.
+                                                c.need_keyframe = true;
+                                                need_kf_signal = true;
+                                            }
+                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                                        }
+                                    }
+                                }
+                                if need_kf_signal {
+                                    let _ = event_tx_main.send(HostEvent::StreamClientNeedsKeyframe);
+                                }
+                            }
                             HostCommand::BroadcastCheats { apply_at_frame, cheats } => {
                                 let st = shared_main.lock().unwrap();
                                 st.broadcast_tcp(HostToClient::CheatsUpdated { apply_at_frame, cheats });
@@ -545,11 +649,21 @@ pub fn start_host(
                                     st.max_players = max_players;
                                     st.files = files_map;
                                     st.file_specs = file_specs.clone();
+                                    let mode = st.netplay_mode;
+                                    let outgoing_files = if mode == NetplayMode::Stream {
+                                        for c in st.clients.values_mut() {
+                                            c.need_keyframe = true;
+                                        }
+                                        Vec::new()
+                                    } else {
+                                        file_specs
+                                    };
                                     st.broadcast_tcp(HostToClient::GameChanged {
                                         core_id: core_id.clone(),
                                         game_title: game_title.clone(),
                                         primary_rom_rel_path: primary_rom_rel_path.clone(),
-                                        files: file_specs,
+                                        netplay_mode: mode,
+                                        files: outgoing_files,
                                     });
                                 }
                                 if let Ok(mut b) = beacon_main.lock() {
@@ -628,9 +742,11 @@ async fn handle_client_tcp(
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HostToClient>();
+    let (media_tx, mut media_rx) = mpsc::channel::<HostToClient>(2);
     let join_res: Result<u32, String> = {
         let mut st = shared.lock().unwrap();
-        if !installed_cores.iter().any(|c| c == &st.core_id) {
+        let require_core = st.netplay_mode == NetplayMode::Rollback;
+        if require_core && !installed_cores.iter().any(|c| c == &st.core_id) {
             Err(format!("客户端缺少所需核心: {}_libretro", st.core_id))
         } else {
             let id = st.next_client_id;
@@ -644,8 +760,16 @@ async fn handle_client_tcp(
                 udp_addr,
                 udp_confirmed: false,
                 tcp_tx: tx.clone(),
+                media_tx: media_tx.clone(),
+                joined: false,
+                need_keyframe: true,
                 last_active: Instant::now(),
             });
+            let welcome_files = if st.netplay_mode == NetplayMode::Stream {
+                Vec::new()
+            } else {
+                st.file_specs.clone()
+            };
             let welcome = HostToClient::Welcome {
                 client_id: id,
                 room_name: st.room_name.clone(),
@@ -657,7 +781,8 @@ async fn handle_client_tcp(
                 input_delay: st.input_delay,
                 max_rollback: st.max_rollback,
                 udp_port: st.udp_port,
-                files: st.file_specs.clone(),
+                netplay_mode: st.netplay_mode,
+                files: welcome_files,
                 players: st.player_list(),
             };
             let _ = tx.send(welcome);
@@ -685,11 +810,31 @@ async fn handle_client_tcp(
         nickname: nickname.clone(),
     });
 
-    // Spawn writer task
+    // Spawn prioritized writer task: control messages ALWAYS preempt media frames!
     let writer_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if write_framed(&mut writer, &msg).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                biased;
+                ctl = rx.recv() => {
+                    match ctl {
+                        Some(msg) => {
+                            if write_framed(&mut writer, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                media = media_rx.recv() => {
+                    match media {
+                        Some(msg) => {
+                            if write_framed(&mut writer, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
             }
         }
     });
@@ -790,7 +935,22 @@ async fn handle_client_tcp(
                         }
                     }
                     ClientToHost::RequestResync { .. } => {
-                        let _ = event_tx.send(HostEvent::ClientRequestResync { client_id });
+                        let is_stream = {
+                            let mut st = shared.lock().unwrap();
+                            if st.netplay_mode == NetplayMode::Stream {
+                                if let Some(c) = st.clients.get_mut(&client_id) {
+                                    c.need_keyframe = true;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if is_stream {
+                            let _ = event_tx.send(HostEvent::StreamClientNeedsKeyframe);
+                        } else {
+                            let _ = event_tx.send(HostEvent::ClientRequestResync { client_id });
+                        }
                     }
                     ClientToHost::InputFrame { seat, inputs, .. } => {
                         let valid_seat = {
@@ -803,6 +963,20 @@ async fn handle_client_tcp(
                             let _ = event_tx.send(HostEvent::ClientInputs {
                                 seat: seat_idx,
                                 inputs,
+                            });
+                        }
+                    }
+                    ClientToHost::StreamInput { seat, mask } => {
+                        let valid_seat = {
+                            let st = shared.lock().unwrap();
+                            st.clients
+                                .get(&client_id)
+                                .and_then(|c| if c.seat == Some(seat) { Some(seat as usize) } else { None })
+                        };
+                        if let Some(seat_idx) = valid_seat {
+                            let _ = event_tx.send(HostEvent::StreamClientInput {
+                                seat: seat_idx,
+                                mask,
                             });
                         }
                     }

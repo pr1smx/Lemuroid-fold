@@ -4,15 +4,17 @@ pub mod host;
 pub mod protocol;
 pub mod rollback;
 pub mod rom_sync;
+pub mod stream;
 
 #[cfg(test)]
 mod integration_tests {
     use super::*;
     use crate::cheat::CheatEntry;
     use crate::config::RuntimePaths;
-    use crate::net::client::ClientEvent;
+    use crate::net::client::{ClientCommand, ClientEvent};
     use crate::net::host::{HostCommand, HostEvent, HostStartParams};
-    use crate::net::protocol::compress_state;
+    use crate::net::protocol::{NetplayMode, compress_state};
+    use crate::net::stream::{StreamDecoder, StreamEncoder};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Mutex};
@@ -76,6 +78,7 @@ mod integration_tests {
                 max_players: 4,
                 input_delay: 1,
                 max_rollback: 8,
+                netplay_mode: NetplayMode::Rollback,
                 hosted_files,
                 shared_hosted_beacon: None,
             },
@@ -183,6 +186,187 @@ mod integration_tests {
 
         host.stop("test done");
         disc_client.stop();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stream_mode_zero_rom_instant_join_video_audio_and_input_roundtrip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+
+        let base = std::env::temp_dir().join(format!(
+            "lanretro_stream_e2e_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let client_paths = RuntimePaths::from_root(base.join("empty_client_runtime"));
+
+        let host = host::start_host(
+            rt.handle(),
+            HostStartParams {
+                room_name: "极速串流测试房".into(),
+                host_name: "Host1P".into(),
+                discovery_port: 46899,
+                control_port: 0,
+                udp_port: 0,
+                core_id: "fbneo".into(),
+                game_title: "三国战纪".into(),
+                primary_rom_rel_path: "arcade/kovshpqszltw.zip".into(),
+                max_players: 4,
+                input_delay: 0,
+                max_rollback: 0,
+                netplay_mode: NetplayMode::Stream,
+                hosted_files: Vec::new(),
+                shared_hosted_beacon: None,
+            },
+        )
+        .unwrap();
+
+        // Client has NO cores installed and NO ROMs on disk!
+        let client = client::connect_to_host(
+            rt.handle(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host.control_port,
+            "ZeroRomClient".into(),
+            vec![],
+            client_paths,
+            true,
+        );
+
+        let mut assigned_client_id = None;
+        let mut ready_stream = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !ready_stream {
+            while let Ok(hev) = host.event_rx.try_recv() {
+                if let HostEvent::ClientRequestJoinSnapshot {
+                    client_id,
+                    desired_seat,
+                    ..
+                } = hev
+                {
+                    let _ = host.cmd_tx.send(HostCommand::SendJoinSnapshot {
+                        client_id,
+                        assigned_seat: desired_seat,
+                        frame: 1,
+                        compressed_state: Vec::new(),
+                        state_crc32: 0,
+                        cheats: Vec::new(),
+                    });
+                }
+            }
+            while let Ok(cev) = client.event_rx.try_recv() {
+                if let ClientEvent::ReadyToPlay {
+                    client_id,
+                    assigned_seat,
+                    netplay_mode,
+                    ..
+                } = cev
+                {
+                    assert_eq!(netplay_mode, NetplayMode::Stream);
+                    assert_eq!(assigned_seat, Some(1));
+                    assigned_client_id = Some(client_id);
+                    ready_stream = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready_stream, "Zero-ROM Stream client should join instantly");
+
+        // Host encodes and broadcasts Keyframe + Delta with PCM audio
+        let mut enc = StreamEncoder::new();
+        let w = 320usize;
+        let h = 224usize;
+        let mut frame1 = vec![0xFF10_2040u32 as i32; w * h];
+        frame1[10 * w + 20] = 0xFFF8_1020u32 as i32;
+        let ef1 = enc.encode_argb(w, h, &frame1, true).unwrap();
+        let pcm1: Vec<i16> = vec![1200, -1200, 2400, -2400];
+        let _ = host.cmd_tx.send(HostCommand::BroadcastStreamMedia {
+            frame: 2,
+            width: ef1.width,
+            height: ef1.height,
+            aspect_ratio: 4.0 / 3.0,
+            is_keyframe: ef1.is_keyframe,
+            video_lz4: ef1.data_lz4,
+            audio_sample_rate: 44100,
+            audio_pcm: pcm1.clone(),
+        });
+
+        let mut frame2 = frame1.clone();
+        frame2[10 * w + 20] = 0xFF18_F430u32 as i32;
+        let ef2 = enc.encode_argb(w, h, &frame2, false).unwrap();
+        assert!(!ef2.is_keyframe);
+        let _ = host.cmd_tx.send(HostCommand::BroadcastStreamMedia {
+            frame: 3,
+            width: ef2.width,
+            height: ef2.height,
+            aspect_ratio: 4.0 / 3.0,
+            is_keyframe: ef2.is_keyframe,
+            video_lz4: ef2.data_lz4,
+            audio_sample_rate: 44100,
+            audio_pcm: vec![500, -500],
+        });
+
+        // Client decodes both video frames and verifies audio
+        let mut dec = StreamDecoder::new();
+        let mut out_argb = Vec::new();
+        let mut frames_decoded = 0;
+        let mut audio_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && frames_decoded < 2 {
+            while let Ok(cev) = client.event_rx.try_recv() {
+                if let ClientEvent::StreamMedia {
+                    width,
+                    height,
+                    is_keyframe,
+                    video_lz4,
+                    audio_sample_rate,
+                    audio_pcm,
+                    ..
+                } = cev
+                {
+                    if audio_sample_rate == 44100 && audio_pcm == pcm1 {
+                        audio_seen = true;
+                    }
+                    if dec
+                        .decode_to_argb(width, height, is_keyframe, &video_lz4, &mut out_argb)
+                        .unwrap()
+                    {
+                        frames_decoded += 1;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(frames_decoded, 2);
+        assert!(audio_seen);
+        let px = out_argb[10 * w + 20] as u32;
+        assert!(((px >> 8) & 0xFF) >= 0xF0, "Delta green channel should be updated");
+
+        // Client sends raw 2-byte StreamInput -> Host receives exact seat + mask
+        let _ = client.cmd_tx.send(ClientCommand::SendStreamInput {
+            client_id: assigned_client_id.unwrap(),
+            seat: 1,
+            mask: 0x0105,
+        });
+        let mut got_input = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && got_input.is_none() {
+            while let Ok(hev) = host.event_rx.try_recv() {
+                if let HostEvent::StreamClientInput { seat, mask } = hev {
+                    got_input = Some((seat, mask));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got_input, Some((1, 0x0105)));
+
+        client.leave("stream test done");
+        host.stop("stream test done");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -37,10 +37,21 @@ pub enum ClientEvent {
         max_players: u8,
         input_delay: u8,
         max_rollback: u8,
+        netplay_mode: NetplayMode,
         frame: u64,
         raw_state: Vec<u8>,
         cheats: Vec<CheatEntry>,
         players: Vec<PlayerInfo>,
+    },
+    StreamMedia {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        video_lz4: Vec<u8>,
+        audio_sample_rate: u32,
+        audio_pcm: Vec<i16>,
     },
     HostFrameBundle {
         latest_frame: u64,
@@ -60,6 +71,7 @@ pub enum ClientEvent {
     GameChanging {
         core_id: String,
         game_title: String,
+        netplay_mode: NetplayMode,
     },
     Disconnected(String),
 }
@@ -71,6 +83,11 @@ pub enum ClientCommand {
         seat: u8,
         latest_frame: u64,
         inputs: Vec<(u64, u16)>,
+    },
+    SendStreamInput {
+        client_id: u32,
+        seat: u8,
+        mask: u16,
     },
     RequestSeatChange(Option<u8>),
     RequestResync(u64),
@@ -205,6 +222,7 @@ async fn client_loop(
             input_delay,
             max_rollback,
             udp_port,
+            netplay_mode,
             files,
             players,
         })) => (
@@ -218,6 +236,7 @@ async fn client_loop(
             input_delay,
             max_rollback,
             udp_port,
+            netplay_mode,
             files,
             players,
         ),
@@ -240,6 +259,7 @@ async fn client_loop(
         input_delay,
         max_rollback,
         host_udp_port,
+        mut netplay_mode,
         initial_files,
         _initial_players,
     ) = welcome;
@@ -268,15 +288,23 @@ async fn client_loop(
         .map_err(|e| anyhow!("校验本地文件失败: {}", e))?
     }
 
-    let (mut pending_files, mut total_bytes_to_fetch) =
-        prepare_sync_async(initial_files, paths.clone(), event_tx.clone()).await?;
+    let (mut pending_files, mut total_bytes_to_fetch) = if netplay_mode == NetplayMode::Stream {
+        (Vec::new(), 0u64)
+    } else {
+        prepare_sync_async(initial_files, paths.clone(), event_tx.clone()).await?
+    };
     let mut fetched_bytes_done: u64 = 0;
     let mut files_done: usize = 0;
     let mut files_total: usize = pending_files.len();
     let mut active_dl: HashMap<String, ActiveDownload> = HashMap::new();
 
     if pending_files.is_empty() {
-        let _ = event_tx.send(ClientEvent::StatusText("本地游戏已就绪，正在同步房间画面...".into()));
+        let ready_msg = if netplay_mode == NetplayMode::Stream {
+            "⚡ 极速串流模式 · 正在接入主机实时画面..."
+        } else {
+            "本地游戏已就绪，正在同步房间画面..."
+        };
+        let _ = event_tx.send(ClientEvent::StatusText(ready_msg.into()));
         write_framed(&mut writer, &ClientToHost::ReadyToJoin { desired_seat: None }).await?;
     } else {
         let first = pending_files.remove(0);
@@ -426,9 +454,13 @@ async fn client_loop(
                                 Err(e) => break Err(e),
                             }
                         };
-                        let local_rom_path = match safe_resolve_target(&paths, FileTargetDir::Roms, &primary_rom_rel_path) {
-                            Ok(p) => p,
-                            Err(e) => break Err(e),
+                        let local_rom_path = if netplay_mode == NetplayMode::Stream {
+                            PathBuf::new()
+                        } else {
+                            match safe_resolve_target(&paths, FileTargetDir::Roms, &primary_rom_rel_path) {
+                                Ok(p) => p,
+                                Err(e) => break Err(e),
+                            }
                         };
                         let _ = event_tx.send(ClientEvent::ReadyToPlay {
                             client_id,
@@ -441,10 +473,32 @@ async fn client_loop(
                             max_players,
                             input_delay,
                             max_rollback,
+                            netplay_mode,
                             frame,
                             raw_state,
                             cheats,
                             players: new_players,
+                        });
+                    }
+                    HostToClient::StreamMedia {
+                        frame,
+                        width,
+                        height,
+                        aspect_ratio,
+                        is_keyframe,
+                        video_lz4,
+                        audio_sample_rate,
+                        audio_pcm,
+                    } => {
+                        let _ = event_tx.send(ClientEvent::StreamMedia {
+                            frame,
+                            width,
+                            height,
+                            aspect_ratio,
+                            is_keyframe,
+                            video_lz4,
+                            audio_sample_rate,
+                            audio_pcm,
                         });
                     }
                     HostToClient::ResyncSnapshot { frame, compressed_state, .. } => {
@@ -465,24 +519,30 @@ async fn client_loop(
                     HostToClient::CheatsUpdated { apply_at_frame, cheats } => {
                         let _ = event_tx.send(ClientEvent::CheatsUpdated { apply_at_frame, cheats });
                     }
-                    HostToClient::GameChanged { core_id: new_core, game_title: new_title, primary_rom_rel_path: new_rel, files } => {
+                    HostToClient::GameChanged { core_id: new_core, game_title: new_title, primary_rom_rel_path: new_rel, netplay_mode: new_mode, files } => {
                         if !auto_follow_game {
                             break Err(anyhow!("主机已切换游戏 ({})", new_title));
                         }
-                        if !installed_cores.iter().any(|c| c == &new_core) {
+                        if new_mode == NetplayMode::Rollback && !installed_cores.iter().any(|c| c == &new_core) {
                             break Err(anyhow!("主机切换到了你未安装的核心: {}", new_core));
                         }
+                        netplay_mode = new_mode;
                         core_id = new_core.clone();
                         game_title = new_title.clone();
                         primary_rom_rel_path = new_rel;
                         let _ = event_tx.send(ClientEvent::GameChanging {
                             core_id: new_core,
                             game_title: new_title,
+                            netplay_mode: new_mode,
                         });
                         active_dl.clear();
-                        let (missing, total) = match prepare_sync_async(files, paths.clone(), event_tx.clone()).await {
-                            Ok(v) => v,
-                            Err(e) => break Err(e),
+                        let (missing, total) = if new_mode == NetplayMode::Stream {
+                            (Vec::new(), 0u64)
+                        } else {
+                            match prepare_sync_async(files, paths.clone(), event_tx.clone()).await {
+                                Ok(v) => v,
+                                Err(e) => break Err(e),
+                            }
                         };
                         pending_files = missing;
                         total_bytes_to_fetch = total;
@@ -534,6 +594,21 @@ async fn client_loop(
                         )
                         .await;
                         let _ = udp_rx_confirmed;
+                    }
+                    ClientCommand::SendStreamInput { client_id, seat, mask } => {
+                        let pkt = UdpNetplayPacket::StreamInput {
+                            client_id,
+                            seat,
+                            mask,
+                        };
+                        if let Ok(bytes) = bincode::serialize(&pkt) {
+                            let _ = udp_sock.send_to(&bytes, host_udp_addr).await;
+                        }
+                        let _ = write_framed(
+                            &mut writer,
+                            &ClientToHost::StreamInput { seat, mask },
+                        )
+                        .await;
                     }
                     ClientCommand::RequestSeatChange(seat) => {
                         let _ = write_framed(&mut writer, &ClientToHost::RequestSeatChange { seat }).await;

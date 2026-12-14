@@ -3,11 +3,38 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 pub const DISCOVERY_MAGIC: &[u8; 8] = b"LRETRO01";
 pub const DISCOVERY_QUERY_MAGIC: &[u8; 8] = b"LRETROQ1";
 pub const DISCOVERY_MULTICAST_V4: [u8; 4] = [239, 255, 45, 68];
 pub const MAX_TCP_FRAME_BYTES: usize = 64 * 1024 * 1024; // 64MB cap (for large savestates/chunks)
+
+/// LAN Netplay transport architecture:
+/// - `Stream` (default): Host-only emulation + real-time RGB565/XOR-Delta/LZ4 video + PCM audio stream
+///   (RustDesk / Parsec style: 0 desync, 0 rollback, 0 ROM sync, works on any 60Hz/120Hz phone/PC).
+/// - `Rollback`: Dual-side deterministic Libretro emulation with state snapshots (legacy / low-bandwidth).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum NetplayMode {
+    #[default]
+    Stream,
+    Rollback,
+}
+
+impl NetplayMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stream => "stream",
+            Self::Rollback => "rollback",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stream => "极速串流",
+            Self::Rollback => "回滚同步",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomBeacon {
@@ -23,6 +50,8 @@ pub struct RoomBeacon {
     pub player_count: u8,
     pub max_players: u8,
     pub current_frame: u64,
+    #[serde(default)]
+    pub netplay_mode: NetplayMode,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +106,11 @@ pub enum ClientToHost {
         latest_frame: u64,
         inputs: Vec<(u64, u16)>,
     },
+    /// Stream-mode instant raw controller state over TCP_NODELAY
+    StreamInput {
+        seat: u8,
+        mask: u16,
+    },
     Ping {
         seq: u32,
         client_time_ms: u64,
@@ -99,6 +133,7 @@ pub enum HostToClient {
         input_delay: u8,
         max_rollback: u8,
         udp_port: u16,
+        netplay_mode: NetplayMode,
         files: Vec<RequiredFileSpec>,
         players: Vec<PlayerInfo>,
     },
@@ -137,10 +172,22 @@ pub enum HostToClient {
         apply_at_frame: u64,
         cheats: Vec<CheatEntry>,
     },
+    /// Stream-mode live video + audio packet from Host to Clients
+    StreamMedia {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        video_lz4: Vec<u8>,
+        audio_sample_rate: u32,
+        audio_pcm: Vec<i16>,
+    },
     GameChanged {
         core_id: String,
         game_title: String,
         primary_rom_rel_path: String,
+        netplay_mode: NetplayMode,
         files: Vec<RequiredFileSpec>,
     },
     HostClosing {
@@ -167,6 +214,12 @@ pub enum UdpNetplayPacket {
         frames: Vec<(u64, [u16; 4])>,
         /// Periodic (frame, crc32) for desync detection
         state_check: Option<(u64, u32)>,
+    },
+    /// Stream-mode ultra-low-latency raw controller bitmask over UDP
+    StreamInput {
+        client_id: u32,
+        seat: u8,
+        mask: u16,
     },
 }
 

@@ -782,7 +782,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                             file, fDone, fTotal, doneB / 1048576.0, totalB / 1048576.0));
                 } else {
                     pbConn.setIndeterminate(true);
-                    tvConnDetail.setText("正在握手与校验游戏文件...");
+                    tvConnDetail.setText("正在接入主机房间...");
                 }
             } else if ("playing".equals(mode)) {
                 String hudShort = obj.optString("hud_short", "");
@@ -814,6 +814,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                     + ":" + obj.optJSONArray("recent_games");
         } else {
             return "T2:" + obj.optString("nickname") + ":" + obj.optInt("display_mode")
+                    + ":" + obj.optString("netplay_mode")
                     + ":" + obj.optString("roms_dir")
                     + ":" + obj.optString("custom_rom_dir")
                     + ":" + obj.optJSONArray("cores")
@@ -937,6 +938,8 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 String coreId = r.optString("core_id", "");
                 int pCount = r.optInt("player_count", 1);
                 int maxP = r.optInt("max_players", 4);
+                String nMode = r.optString("netplay_mode", "stream");
+                String modeBadge = "rollback".equals(nMode) ? "🔄 回滚同步" : "⚡ 极速串流";
 
                 LinearLayout card = makeCard();
                 LinearLayout row = new LinearLayout(this);
@@ -947,9 +950,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 info.setOrientation(LinearLayout.VERTICAL);
 
                 TextView t1 = new TextView(this);
-                t1.setText(rName + "  (" + pCount + "/" + maxP + "人)");
+                t1.setText(rName + "  (" + pCount + "/" + maxP + "人)  " + modeBadge);
                 t1.setTextColor(TEXT_MAIN);
-                t1.setTextSize(16f);
+                t1.setTextSize(15.5f);
                 t1.setTypeface(Typeface.DEFAULT_BOLD);
 
                 TextView t2 = new TextView(this);
@@ -1441,22 +1444,95 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     }
 
     private void showHostConfirmDialog(String title, String romPath, String coreId) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(12), dp(20), dp(4));
+
         EditText etRoom = new EditText(this);
         etRoom.setText(lastStatus.optString("room_name", "手机街机房"));
         etRoom.setHint("输入房间名称");
         etRoom.setSingleLine(true);
+        box.addView(etRoom);
+
+        TextView tvModeTitle = new TextView(this);
+        tvModeTitle.setText("\n联机传输模式：");
+        tvModeTitle.setTextSize(13.5f);
+        tvModeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(tvModeTitle);
+
+        boolean isRollback = "rollback".equals(lastStatus.optString("netplay_mode", "stream"));
+        final int[] chosenMode = { isRollback ? 1 : 0 };
+
+        android.widget.RadioGroup rg = new android.widget.RadioGroup(this);
+        android.widget.RadioButton rbStream = new android.widget.RadioButton(this);
+        rbStream.setText("⚡ 极速串流（默认推荐 · 类 RustDesk，零卡顿零不同步，分机免下 ROM 秒进）");
+        rbStream.setTextSize(12.5f);
+        rbStream.setId(1001);
+        android.widget.RadioButton rbRollback = new android.widget.RadioButton(this);
+        rbRollback.setText("🔄 回滚同步（传统双端模拟 · 极低带宽，分机自动同步 ROM）");
+        rbRollback.setTextSize(12.5f);
+        rbRollback.setId(1002);
+        rg.addView(rbStream);
+        rg.addView(rbRollback);
+        rg.check(isRollback ? 1002 : 1001);
+        rg.setOnCheckedChangeListener((g, checkedId) -> chosenMode[0] = (checkedId == 1002) ? 1 : 0);
+        box.addView(rg);
 
         new AlertDialog.Builder(this)
                 .setTitle("开房联机: " + title)
-                .setMessage("开房后，同 Wi-Fi 的电脑、Mac、其他手机都能自动发现并一键拉取游戏加入！")
-                .setView(etRoom)
-                .setPositiveButton("🚀 立即开房", (d, w) ->
-                        NativeBridge.nativeStartLocalGame(romPath, coreId, true, etRoom.getText().toString().trim()))
+                .setMessage("开房后，同 Wi-Fi 的电脑、Mac、其他手机都能自动发现并一键加入！")
+                .setView(box)
+                .setPositiveButton("🚀 立即开房", (d, w) -> {
+                    NativeBridge.nativeSetNetplayMode(chosenMode[0]);
+                    NativeBridge.nativeStartLocalGame(romPath, coreId, true, etRoom.getText().toString().trim());
+                })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
     private void renderSettingsTab() {
+        // 0. Netplay Architecture Mode card (Stream vs Rollback)
+        LinearLayout netCard = makeCard();
+        TextView tNet = new TextView(this);
+        tNet.setText("🌐 局域网联机引擎模式");
+        tNet.setTextColor(TEXT_MAIN);
+        tNet.setTextSize(15f);
+        tNet.setTypeface(Typeface.DEFAULT_BOLD);
+        netCard.addView(tNet);
+
+        String curNetMode = lastStatus.optString("netplay_mode", "stream");
+        boolean isRollbackMode = "rollback".equals(curNetMode);
+        TextView tNetSub = new TextView(this);
+        tNetSub.setText(isRollbackMode
+                ? "当前: 🔄 回滚同步（主分机双端各自运行模拟器，自动同步 ROM，省流量但对分机帧率敏感）"
+                : "当前: ⚡ 极速串流（推荐 · 类 RustDesk，主机独跑模拟器并实时推送超低延迟画音，分机免下 ROM 零回滚零不同步！）");
+        tNetSub.setTextColor(isRollbackMode ? ACCENT_WARN : ACCENT_CYAN);
+        tNetSub.setTextSize(12.5f);
+        tNetSub.setPadding(0, dp(6), 0, dp(10));
+        netCard.addView(tNetSub);
+
+        LinearLayout netBtnRow = new LinearLayout(this);
+        netBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button btnStream = makeBtn("⚡ 极速串流 (推荐)", !isRollbackMode ? ACCENT : BG_INPUT);
+        btnStream.setTextSize(13f);
+        btnStream.setOnClickListener(v -> {
+            NativeBridge.nativeSetNetplayMode(0);
+            lastLobbySignature = "";
+        });
+        LinearLayout.LayoutParams lpNet1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        lpNet1.rightMargin = dp(8);
+        netBtnRow.addView(btnStream, lpNet1);
+
+        Button btnRollback = makeBtn("🔄 回滚同步", isRollbackMode ? ACCENT : BG_INPUT);
+        btnRollback.setTextSize(13f);
+        btnRollback.setOnClickListener(v -> {
+            NativeBridge.nativeSetNetplayMode(1);
+            lastLobbySignature = "";
+        });
+        netBtnRow.addView(btnRollback, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        netCard.addView(netBtnRow);
+        contentHost.addView(netCard);
+
         // 1. Foldable / Slab Display Layout card
         LinearLayout layoutCard = makeCard();
         TextView tLay = new TextView(this);

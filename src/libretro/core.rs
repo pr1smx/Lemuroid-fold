@@ -42,6 +42,8 @@ struct HostState {
     av_info: retro_system_av_info,
     av_info_dirty: bool,
     audio_producer: Option<AudioProducer>,
+    stream_audio_capture: bool,
+    captured_audio: Vec<i16>,
     in_rollback: bool,
     shutdown_requested: bool,
     last_core_message: Option<String>,
@@ -160,6 +162,8 @@ impl HostState {
             av_info: retro_system_av_info::default(),
             av_info_dirty: false,
             audio_producer: None,
+            stream_audio_capture: false,
+            captured_audio: Vec::new(),
             in_rollback: false,
             shutdown_requested: false,
             last_core_message: None,
@@ -627,6 +631,10 @@ unsafe extern "C" fn audio_sample_cb(left: i16, right: i16) {
         let samples = [left, right];
         prod.push_i16_stereo(&samples);
     }
+    if host.stream_audio_capture && host.captured_audio.len() < 16384 {
+        host.captured_audio.push(left);
+        host.captured_audio.push(right);
+    }
 }
 
 unsafe extern "C" fn audio_sample_batch_cb(data: *const i16, frames: usize) -> usize {
@@ -639,9 +647,12 @@ unsafe extern "C" fn audio_sample_batch_cb(data: *const i16, frames: usize) -> u
     if host.in_rollback || frames == 0 {
         return frames;
     }
+    let slice = unsafe { std::slice::from_raw_parts(data, frames * 2) };
     if let Some(ref mut prod) = host.audio_producer {
-        let slice = unsafe { std::slice::from_raw_parts(data, frames * 2) };
         prod.push_i16_stereo(slice);
+    }
+    if host.stream_audio_capture && host.captured_audio.len() + slice.len() <= 16384 {
+        host.captured_audio.extend_from_slice(slice);
     }
     frames
 }
@@ -1083,6 +1094,35 @@ impl LibretroCore {
             } else {
                 (*HOST_PTR).last_core_message.take()
             }
+        }
+    }
+
+    pub fn set_stream_audio_capture(&self, enabled: bool) {
+        unsafe {
+            if !HOST_PTR.is_null() {
+                let host = &mut *HOST_PTR;
+                host.stream_audio_capture = enabled;
+                if !enabled {
+                    host.captured_audio.clear();
+                }
+            }
+        }
+    }
+
+    pub fn take_captured_audio(&self) -> (u32, Vec<i16>) {
+        unsafe {
+            if HOST_PTR.is_null() {
+                return (44100, Vec::new());
+            }
+            let host = &mut *HOST_PTR;
+            let sr = host.av_info.timing.sample_rate;
+            let rate = if (8000.0..=192000.0).contains(&sr) {
+                sr.round() as u32
+            } else {
+                44100
+            };
+            let pcm = std::mem::take(&mut host.captured_audio);
+            (rate, pcm)
         }
     }
 
