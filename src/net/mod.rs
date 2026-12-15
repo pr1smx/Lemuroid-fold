@@ -13,7 +13,7 @@ mod integration_tests {
     use crate::config::RuntimePaths;
     use crate::net::client::{ClientCommand, ClientEvent};
     use crate::net::host::{HostCommand, HostEvent, HostStartParams};
-    use crate::net::protocol::{NetplayMode, compress_state};
+    use crate::net::protocol::{NetplayMode, StreamCodec, compress_state};
     use crate::net::stream::{StreamDecoder, StreamEncoder};
     use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
@@ -79,6 +79,7 @@ mod integration_tests {
                 input_delay: 1,
                 max_rollback: 8,
                 netplay_mode: NetplayMode::Rollback,
+                host_supports_h264: false,
                 hosted_files,
                 shared_hosted_beacon: None,
             },
@@ -109,6 +110,7 @@ mod integration_tests {
             vec!["fbneo".into()],
             client_paths.clone(),
             true,
+            false,
         );
 
         let fake_state: Vec<u8> = (0..(300 * 1024)).map(|i| ((i * 31) % 256) as u8).collect();
@@ -221,6 +223,7 @@ mod integration_tests {
                 input_delay: 0,
                 max_rollback: 0,
                 netplay_mode: NetplayMode::Stream,
+                host_supports_h264: false,
                 hosted_files: Vec::new(),
                 shared_hosted_beacon: None,
             },
@@ -236,6 +239,7 @@ mod integration_tests {
             vec![],
             client_paths,
             true,
+            false,
         );
 
         let mut assigned_client_id = None;
@@ -367,6 +371,135 @@ mod integration_tests {
 
         client.leave("stream test done");
         host.stop("stream test done");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stream_mode_h264_udp_chunk_fragmentation_and_audio_roundtrip() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+
+        let base = std::env::temp_dir().join(format!(
+            "lanretro_h264_e2e_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let client_paths = RuntimePaths::from_root(base.join("empty_h264_client"));
+
+        let host = host::start_host(
+            rt.handle(),
+            HostStartParams {
+                room_name: "H264测试房".into(),
+                host_name: "AndroidHost".into(),
+                discovery_port: 46909,
+                control_port: 0,
+                udp_port: 0,
+                core_id: "fbneo".into(),
+                game_title: "合金弹头".into(),
+                primary_rom_rel_path: "arcade/mslugx.zip".into(),
+                max_players: 4,
+                input_delay: 0,
+                max_rollback: 0,
+                netplay_mode: NetplayMode::Stream,
+                host_supports_h264: true,
+                hosted_files: Vec::new(),
+                shared_hosted_beacon: None,
+            },
+        )
+        .unwrap();
+
+        let client = client::connect_to_host(
+            rt.handle(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host.control_port,
+            "AndroidH264Client".into(),
+            vec![],
+            client_paths,
+            true,
+            true,
+        );
+
+        let mut ready_h264 = false;
+        let mut h264_count_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (!ready_h264 || !h264_count_seen) {
+            while let Ok(hev) = host.event_rx.try_recv() {
+                match hev {
+                    HostEvent::ClientRequestJoinSnapshot { client_id, desired_seat, .. } => {
+                        let _ = host.cmd_tx.send(HostCommand::SendJoinSnapshot {
+                            client_id,
+                            assigned_seat: desired_seat,
+                            frame: 1,
+                            compressed_state: Vec::new(),
+                            state_crc32: 0,
+                            cheats: Vec::new(),
+                        });
+                    }
+                    HostEvent::StreamCodecCounts { h264_clients, .. } => {
+                        if h264_clients == 1 {
+                            h264_count_seen = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            while let Ok(cev) = client.event_rx.try_recv() {
+                if let ClientEvent::ReadyToPlay { stream_codec, assigned_seat, .. } = cev {
+                    assert_eq!(stream_codec, StreamCodec::H264);
+                    assert_eq!(assigned_seat, Some(1));
+                    ready_h264 = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready_h264 && h264_count_seen);
+
+        // Broadcast a multi-chunk 14KB simulated H.264 IDR frame + 1470-sample stereo audio over UDP!
+        let fake_nal: Vec<u8> = (0..14500).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+        let fake_pcm: Vec<i16> = (0..1470).map(|i| ((i * 19) % 3000) as i16).collect();
+        let _ = host.cmd_tx.send(HostCommand::BroadcastStreamH264 {
+            frame: 10,
+            width: 896,
+            height: 448,
+            aspect_ratio: 4.0 / 3.0,
+            is_keyframe: true,
+            nal_bytes: fake_nal.clone(),
+        });
+        let _ = host.cmd_tx.send(HostCommand::BroadcastStreamAudio {
+            frame: 10,
+            sample_rate: 44100,
+            pcm: fake_pcm.clone(),
+        });
+
+        let mut got_nal = None;
+        let mut got_audio_len = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && (got_nal.is_none() || got_audio_len < fake_pcm.len()) {
+            while let Ok(cev) = client.event_rx.try_recv() {
+                match cev {
+                    ClientEvent::StreamH264 { frame, width, height, is_keyframe, nal_bytes, .. } => {
+                        assert_eq!((frame, width, height, is_keyframe), (10, 896, 448, true));
+                        got_nal = Some(nal_bytes);
+                    }
+                    ClientEvent::StreamAudio { sample_rate, pcm } => {
+                        assert_eq!(sample_rate, 44100);
+                        got_audio_len += pcm.len();
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got_nal.as_ref(), Some(&fake_nal));
+        assert_eq!(got_audio_len, fake_pcm.len());
+
+        client.leave("h264 test done");
+        host.stop("h264 test done");
         let _ = std::fs::remove_dir_all(&base);
     }
 

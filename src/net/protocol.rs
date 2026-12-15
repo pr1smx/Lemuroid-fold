@@ -3,11 +3,39 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 pub const DISCOVERY_MAGIC: &[u8; 8] = b"LRETRO01";
 pub const DISCOVERY_QUERY_MAGIC: &[u8; 8] = b"LRETROQ1";
 pub const DISCOVERY_MULTICAST_V4: [u8; 4] = [239, 255, 45, 68];
 pub const MAX_TCP_FRAME_BYTES: usize = 64 * 1024 * 1024; // 64MB cap (for large savestates/chunks)
+/// MTU-safe UDP payload chunk size for H.264 NAL units and audio packets
+pub const H264_UDP_CHUNK_BYTES: usize = 1200;
+
+/// Video transport codec negotiated during Stream-mode handshake:
+/// - `H264`: Hardware MediaCodec H.264 CBR over UDP chunks (zero HOL blocking, 4-8 Mbps steady)
+/// - `Rgb565Lz4`: Pure-Rust lossless RGB565 + motion-compensated XOR + LZ4 over TCP (universal fallback)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum StreamCodec {
+    #[default]
+    Rgb565Lz4,
+    H264,
+}
+
+impl StreamCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgb565Lz4 => "rgb565_lz4",
+            Self::H264 => "h264_udp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgb565Lz4 => "无损像素流",
+            Self::H264 => "H.264硬解UDP",
+        }
+    }
+}
 
 /// LAN Netplay transport architecture:
 /// - `Stream` (default): Host-only emulation + real-time RGB565/XOR-Delta/LZ4 video + PCM audio stream
@@ -86,6 +114,8 @@ pub enum ClientToHost {
         nickname: String,
         installed_cores: Vec<String>,
         udp_port: u16,
+        #[serde(default)]
+        supports_h264: bool,
     },
     RequestFile {
         file_id: String,
@@ -134,6 +164,8 @@ pub enum HostToClient {
         max_rollback: u8,
         udp_port: u16,
         netplay_mode: NetplayMode,
+        #[serde(default)]
+        stream_codec: StreamCodec,
         files: Vec<RequiredFileSpec>,
         players: Vec<PlayerInfo>,
     },
@@ -172,7 +204,7 @@ pub enum HostToClient {
         apply_at_frame: u64,
         cheats: Vec<CheatEntry>,
     },
-    /// Stream-mode live video + audio packet from Host to Clients
+    /// Stream-mode live video + audio packet from Host to Clients (RGB565+LZ4 path)
     StreamMedia {
         frame: u64,
         width: u16,
@@ -182,6 +214,20 @@ pub enum HostToClient {
         video_lz4: Vec<u8>,
         audio_sample_rate: u32,
         audio_pcm: Vec<i16>,
+    },
+    /// Stream-mode H.264 NAL unit delivered over TCP (fallback before UDP is confirmed or if UDP blocked)
+    StreamH264 {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        nal_bytes: Vec<u8>,
+    },
+    /// Stream-mode audio packet delivered over TCP (fallback before UDP is confirmed)
+    StreamAudio {
+        sample_rate: u32,
+        pcm: Vec<i16>,
     },
     GameChanged {
         core_id: String,
@@ -220,6 +266,23 @@ pub enum UdpNetplayPacket {
         client_id: u32,
         seat: u8,
         mask: u16,
+    },
+    /// Stream-mode MTU-fragmented hardware H.264 NAL chunk over UDP (zero TCP HOL blocking)
+    StreamH264Chunk {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        chunk_idx: u16,
+        chunk_count: u16,
+        data: Vec<u8>,
+    },
+    /// Stream-mode MTU-safe PCM stereo audio chunk over UDP
+    StreamAudio {
+        frame: u64,
+        sample_rate: u32,
+        pcm: Vec<i16>,
     },
 }
 

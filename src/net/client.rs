@@ -4,7 +4,7 @@ use crate::libretro::core::MAX_PLAYERS;
 use crate::net::protocol::*;
 use crate::net::rom_sync::{file_matches_locally, safe_resolve_target, sha256_file};
 use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,6 +38,7 @@ pub enum ClientEvent {
         input_delay: u8,
         max_rollback: u8,
         netplay_mode: NetplayMode,
+        stream_codec: StreamCodec,
         frame: u64,
         raw_state: Vec<u8>,
         cheats: Vec<CheatEntry>,
@@ -52,6 +53,18 @@ pub enum ClientEvent {
         video_lz4: Vec<u8>,
         audio_sample_rate: u32,
         audio_pcm: Vec<i16>,
+    },
+    StreamH264 {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        nal_bytes: Vec<u8>,
+    },
+    StreamAudio {
+        sample_rate: u32,
+        pcm: Vec<i16>,
     },
     HostFrameBundle {
         latest_frame: u64,
@@ -120,6 +133,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn connect_to_host(
     runtime: &tokio::runtime::Handle,
     host_ip: IpAddr,
@@ -128,6 +142,7 @@ pub fn connect_to_host(
     installed_cores: Vec<String>,
     paths: RuntimePaths,
     auto_follow_game: bool,
+    supports_h264: bool,
 ) -> ClientHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<ClientEvent>();
@@ -141,6 +156,7 @@ pub fn connect_to_host(
             installed_cores,
             paths,
             auto_follow_game,
+            supports_h264,
             cmd_rx,
             event_tx.clone(),
             stop_rx,
@@ -155,6 +171,143 @@ pub fn connect_to_host(
         cmd_tx,
         event_rx,
         stop_tx,
+    }
+}
+
+struct PendingH264Frame {
+    width: u16,
+    height: u16,
+    aspect_ratio: f32,
+    is_keyframe: bool,
+    chunk_count: usize,
+    received: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
+struct H264UdpReassembler {
+    pending: BTreeMap<u64, PendingH264Frame>,
+    last_emitted_frame: u64,
+}
+
+impl H264UdpReassembler {
+    fn new() -> Self {
+        Self {
+            pending: BTreeMap::new(),
+            last_emitted_frame: 0,
+        }
+    }
+
+    /// Inserts a UDP H.264 chunk. Returns `(Option<completed_event>, skipped_incomplete_frame)`.
+    fn ingest(
+        &mut self,
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        chunk_idx: u16,
+        chunk_count: u16,
+        data: Vec<u8>,
+    ) -> (Option<ClientEvent>, bool) {
+        let count = chunk_count as usize;
+        let idx = chunk_idx as usize;
+        if count == 0 || count > 256 || idx >= count || frame <= self.last_emitted_frame {
+            return (None, false);
+        }
+
+        // Fast path for single-chunk frames (most P-frames at 6Mbps are 1-10 chunks)
+        if count == 1 {
+            let skipped = self.drop_older_than(frame);
+            self.last_emitted_frame = frame;
+            return (
+                Some(ClientEvent::StreamH264 {
+                    frame,
+                    width,
+                    height,
+                    aspect_ratio,
+                    is_keyframe,
+                    nal_bytes: data,
+                }),
+                skipped && !is_keyframe,
+            );
+        }
+
+        let entry = self.pending.entry(frame).or_insert_with(|| PendingH264Frame {
+            width,
+            height,
+            aspect_ratio,
+            is_keyframe,
+            chunk_count: count,
+            received: 0,
+            chunks: vec![None; count],
+        });
+        if entry.chunk_count != count {
+            return (None, false);
+        }
+        if entry.chunks[idx].is_none() {
+            entry.chunks[idx] = Some(data);
+            entry.received += 1;
+        }
+
+        if entry.received == entry.chunk_count {
+            let done = self.pending.remove(&frame).unwrap();
+            let skipped = self.drop_older_than(frame);
+            self.last_emitted_frame = frame;
+            let total_len: usize = done
+                .chunks
+                .iter()
+                .map(|c| c.as_ref().map(|v| v.len()).unwrap_or(0))
+                .sum();
+            let mut nal = Vec::with_capacity(total_len);
+            for part in done.chunks.into_iter().flatten() {
+                nal.extend_from_slice(&part);
+            }
+            return (
+                Some(ClientEvent::StreamH264 {
+                    frame,
+                    width: done.width,
+                    height: done.height,
+                    aspect_ratio: done.aspect_ratio,
+                    is_keyframe: done.is_keyframe,
+                    nal_bytes: nal,
+                }),
+                skipped && !done.is_keyframe,
+            );
+        }
+
+        // Keep at most 4 in-flight frames so memory stays tiny
+        let mut dropped_old = false;
+        while self.pending.len() > 4 {
+            if let Some((&oldest, _)) = self.pending.iter().next() {
+                self.pending.remove(&oldest);
+                dropped_old = true;
+            }
+        }
+        (None, dropped_old)
+    }
+
+    fn drop_older_than(&mut self, frame: u64) -> bool {
+        let stale: Vec<u64> = self
+            .pending
+            .keys()
+            .copied()
+            .take_while(|&k| k < frame)
+            .collect();
+        let any = !stale.is_empty();
+        for k in stale {
+            self.pending.remove(&k);
+        }
+        any
+    }
+
+    fn accept_tcp_frame(&mut self, frame: u64) -> bool {
+        if frame <= self.last_emitted_frame {
+            return false;
+        }
+        self.drop_older_than(frame);
+        self.pending.remove(&frame);
+        self.last_emitted_frame = frame;
+        true
     }
 }
 
@@ -174,6 +327,7 @@ async fn client_loop(
     installed_cores: Vec<String>,
     paths: RuntimePaths,
     auto_follow_game: bool,
+    supports_h264: bool,
     mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
     event_tx: std::sync::mpsc::Sender<ClientEvent>,
     mut stop_rx: watch::Receiver<bool>,
@@ -200,6 +354,7 @@ async fn client_loop(
             nickname,
             installed_cores: installed_cores.clone(),
             udp_port: local_udp_port,
+            supports_h264,
         },
     )
     .await?;
@@ -223,6 +378,7 @@ async fn client_loop(
             max_rollback,
             udp_port,
             netplay_mode,
+            stream_codec,
             files,
             players,
         })) => (
@@ -237,6 +393,7 @@ async fn client_loop(
             max_rollback,
             udp_port,
             netplay_mode,
+            stream_codec,
             files,
             players,
         ),
@@ -260,11 +417,24 @@ async fn client_loop(
         max_rollback,
         host_udp_port,
         mut netplay_mode,
+        stream_codec,
         initial_files,
         _initial_players,
     ) = welcome;
 
     let host_udp_addr = SocketAddr::new(host_ip, host_udp_port);
+
+    // Immediately punch/confirm our UDP endpoint with Host so zero-HOL-blocking UDP video+audio starts instantly!
+    if netplay_mode == NetplayMode::Stream {
+        let hello_udp = UdpNetplayPacket::StreamInput {
+            client_id,
+            seat: 255, // non-gameplay probe to register UDP SocketAddr on Host
+            mask: 0,
+        };
+        if let Ok(bytes) = bincode::serialize(&hello_udp) {
+            let _ = udp_sock.send_to(&bytes, host_udp_addr).await;
+        }
+    }
 
     // Determine missing files asynchronously in spawn_blocking so large ROM SHA-256 checks never stall heartbeats
     async fn prepare_sync_async(
@@ -342,6 +512,8 @@ async fn client_loop(
     let mut last_host_activity = Instant::now();
     let mut udp_rx_confirmed = false;
     let mut udp_buf = [0u8; 8192];
+    let mut h264_reasm = H264UdpReassembler::new();
+    let mut last_idr_req = Instant::now() - Duration::from_secs(1);
 
     let loop_result: Result<()> = loop {
         tokio::select! {
@@ -363,13 +535,51 @@ async fn client_loop(
             udp_res = udp_sock.recv_from(&mut udp_buf) => {
                 if let Ok((n, _src)) = udp_res {
                     last_host_activity = Instant::now();
-                    if let Ok(UdpNetplayPacket::HostFrameBundle { latest_frame, frames, state_check }) = bincode::deserialize(&udp_buf[..n]) {
-                        udp_rx_confirmed = true;
-                        let _ = event_tx.send(ClientEvent::HostFrameBundle {
-                            latest_frame,
-                            frames,
-                            state_check,
-                        });
+                    match bincode::deserialize::<UdpNetplayPacket>(&udp_buf[..n]) {
+                        Ok(UdpNetplayPacket::HostFrameBundle { latest_frame, frames, state_check }) => {
+                            udp_rx_confirmed = true;
+                            let _ = event_tx.send(ClientEvent::HostFrameBundle {
+                                latest_frame,
+                                frames,
+                                state_check,
+                            });
+                        }
+                        Ok(UdpNetplayPacket::StreamH264Chunk {
+                            frame,
+                            width,
+                            height,
+                            aspect_ratio,
+                            is_keyframe,
+                            chunk_idx,
+                            chunk_count,
+                            data,
+                        }) => {
+                            udp_rx_confirmed = true;
+                            let (ev_opt, need_idr) = h264_reasm.ingest(
+                                frame,
+                                width,
+                                height,
+                                aspect_ratio,
+                                is_keyframe,
+                                chunk_idx,
+                                chunk_count,
+                                data,
+                            );
+                            if let Some(ev) = ev_opt {
+                                let _ = event_tx.send(ev);
+                            }
+                            if need_idr && last_idr_req.elapsed() > Duration::from_millis(300) {
+                                last_idr_req = Instant::now();
+                                let _ = write_framed(&mut writer, &ClientToHost::RequestResync { frame: 0 }).await;
+                            }
+                        }
+                        Ok(UdpNetplayPacket::StreamAudio { sample_rate, pcm, .. }) => {
+                            udp_rx_confirmed = true;
+                            if !pcm.is_empty() {
+                                let _ = event_tx.send(ClientEvent::StreamAudio { sample_rate, pcm });
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -474,6 +684,7 @@ async fn client_loop(
                             input_delay,
                             max_rollback,
                             netplay_mode,
+                            stream_codec,
                             frame,
                             raw_state,
                             cheats,
@@ -500,6 +711,30 @@ async fn client_loop(
                             audio_sample_rate,
                             audio_pcm,
                         });
+                    }
+                    HostToClient::StreamH264 {
+                        frame,
+                        width,
+                        height,
+                        aspect_ratio,
+                        is_keyframe,
+                        nal_bytes,
+                    } => {
+                        if h264_reasm.accept_tcp_frame(frame) {
+                            let _ = event_tx.send(ClientEvent::StreamH264 {
+                                frame,
+                                width,
+                                height,
+                                aspect_ratio,
+                                is_keyframe,
+                                nal_bytes,
+                            });
+                        }
+                    }
+                    HostToClient::StreamAudio { sample_rate, pcm } => {
+                        if !pcm.is_empty() {
+                            let _ = event_tx.send(ClientEvent::StreamAudio { sample_rate, pcm });
+                        }
                     }
                     HostToClient::ResyncSnapshot { frame, compressed_state, .. } => {
                         if let Ok(raw_state) = decompress_state(&compressed_state) {

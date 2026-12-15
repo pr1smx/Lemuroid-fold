@@ -214,6 +214,10 @@ pub enum HostEvent {
         mask: u16,
     },
     StreamClientNeedsKeyframe,
+    StreamCodecCounts {
+        lz4_clients: usize,
+        h264_clients: usize,
+    },
     ClientDisconnected {
         client_id: u32,
         nickname: String,
@@ -255,6 +259,19 @@ pub enum HostCommand {
         audio_sample_rate: u32,
         audio_pcm: Vec<i16>,
     },
+    BroadcastStreamH264 {
+        frame: u64,
+        width: u16,
+        height: u16,
+        aspect_ratio: f32,
+        is_keyframe: bool,
+        nal_bytes: Vec<u8>,
+    },
+    BroadcastStreamAudio {
+        frame: u64,
+        sample_rate: u32,
+        pcm: Vec<i16>,
+    },
     BroadcastCheats {
         apply_at_frame: u64,
         cheats: Vec<CheatEntry>,
@@ -279,6 +296,7 @@ struct ConnectedClient {
     udp_confirmed: bool,
     tcp_tx: mpsc::UnboundedSender<HostToClient>,
     media_q: Arc<ClientMediaQueue>,
+    stream_codec: StreamCodec,
     joined: bool,
     need_keyframe: bool,
     last_active: Instant,
@@ -296,6 +314,7 @@ struct SharedRoomState {
     max_rollback: u8,
     udp_port: u16,
     netplay_mode: NetplayMode,
+    host_supports_h264: bool,
     media_backlog: Arc<AtomicUsize>,
     last_kf_request: Instant,
     files: HashMap<String, HostedFileEntry>,
@@ -356,6 +375,21 @@ impl SharedRoomState {
             let _ = c.tcp_tx.send(msg.clone());
         }
     }
+
+    fn codec_counts(&self) -> (usize, usize) {
+        let mut lz4 = 0usize;
+        let mut h264 = 0usize;
+        for c in self.clients.values() {
+            if !c.joined {
+                continue;
+            }
+            match c.stream_codec {
+                StreamCodec::Rgb565Lz4 => lz4 += 1,
+                StreamCodec::H264 => h264 += 1,
+            }
+        }
+        (lz4, h264)
+    }
 }
 
 pub struct HostHandle {
@@ -412,6 +446,7 @@ pub struct HostStartParams {
     pub input_delay: u8,
     pub max_rollback: u8,
     pub netplay_mode: NetplayMode,
+    pub host_supports_h264: bool,
     pub hosted_files: Vec<HostedFileEntry>,
     pub shared_hosted_beacon: Option<Arc<Mutex<Option<RoomBeacon>>>>,
 }
@@ -494,6 +529,7 @@ pub fn start_host(
         max_rollback: params.max_rollback,
         udp_port: actual_udp_port,
         netplay_mode: params.netplay_mode,
+        host_supports_h264: params.host_supports_h264,
         media_backlog: Arc::clone(&media_backlog),
         last_kf_request: Instant::now() - Duration::from_secs(1),
         files: files_map,
@@ -641,12 +677,17 @@ pub fn start_host(
                             }
                             if !out.is_empty() {
                                 let players = st.player_list();
+                                let (lz4_c, h264_c) = st.codec_counts();
                                 st.broadcast_tcp(HostToClient::PlayersUpdated { players: players.clone() });
                                 if let Ok(mut b) = beacon_main.lock() {
                                     b.player_count = players.len() as u8;
                                     sync_slot(&b);
                                 }
                                 let _ = event_tx_main.send(HostEvent::PlayersChanged(players));
+                                let _ = event_tx_main.send(HostEvent::StreamCodecCounts {
+                                    lz4_clients: lz4_c,
+                                    h264_clients: h264_c,
+                                });
                             }
                             out
                         };
@@ -676,7 +717,7 @@ pub fn start_host(
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             HostCommand::SendJoinSnapshot { client_id, assigned_seat, frame, compressed_state, state_crc32, cheats } => {
-                                let (seat, players, target_tx, is_stream) = {
+                                let (seat, players, target_tx, is_stream, codec_counts) = {
                                     let mut st = shared_main.lock().unwrap();
                                     let seat = st.allocate_seat(assigned_seat, client_id);
                                     let is_stream = st.netplay_mode == NetplayMode::Stream;
@@ -686,15 +727,22 @@ pub fn start_host(
                                         c.need_keyframe = true;
                                     }
                                     let players = st.player_list();
+                                    let counts = st.codec_counts();
                                     let target_tx = st.clients.get(&client_id).map(|c| c.tcp_tx.clone());
                                     if let Ok(mut b) = beacon_main.lock() {
                                         b.player_count = players.len() as u8;
                                         sync_slot(&b);
                                     }
                                     st.broadcast_tcp(HostToClient::PlayersUpdated { players: players.clone() });
-                                    (seat, players, target_tx, is_stream)
+                                    (seat, players, target_tx, is_stream, counts)
                                 };
                                 let _ = event_tx_main.send(HostEvent::PlayersChanged(players.clone()));
+                                if is_stream {
+                                    let _ = event_tx_main.send(HostEvent::StreamCodecCounts {
+                                        lz4_clients: codec_counts.0,
+                                        h264_clients: codec_counts.1,
+                                    });
+                                }
                                 if let Some(tx) = target_tx {
                                     let _ = tx.send(HostToClient::JoinSnapshot {
                                         assigned_seat: seat,
@@ -783,7 +831,7 @@ pub fn start_host(
                                 {
                                     let mut st = shared_main.lock().unwrap();
                                     for c in st.clients.values_mut() {
-                                        if !c.joined {
+                                        if !c.joined || c.stream_codec != StreamCodec::Rgb565Lz4 {
                                             continue;
                                         }
                                         if is_keyframe {
@@ -815,6 +863,129 @@ pub fn start_host(
                                 }
                                 if need_kf_signal {
                                     let _ = event_tx_main.send(HostEvent::StreamClientNeedsKeyframe);
+                                }
+                            }
+                            HostCommand::BroadcastStreamH264 {
+                                frame,
+                                width,
+                                height,
+                                aspect_ratio,
+                                is_keyframe,
+                                nal_bytes,
+                            } => {
+                                if nal_bytes.is_empty() {
+                                    continue;
+                                }
+                                if let Ok(mut b) = beacon_main.lock() {
+                                    b.current_frame = frame;
+                                    sync_slot(&b);
+                                }
+                                let (udp_targets, tcp_targets): (Vec<SocketAddr>, Vec<Arc<ClientMediaQueue>>) = {
+                                    let mut st = shared_main.lock().unwrap();
+                                    let mut u = Vec::new();
+                                    let mut t = Vec::new();
+                                    for c in st.clients.values_mut() {
+                                        if !c.joined || c.stream_codec != StreamCodec::H264 {
+                                            continue;
+                                        }
+                                        if is_keyframe {
+                                            c.need_keyframe = false;
+                                        }
+                                        if c.udp_confirmed {
+                                            u.push(c.udp_addr);
+                                        } else {
+                                            t.push(Arc::clone(&c.media_q));
+                                        }
+                                    }
+                                    (u, t)
+                                };
+                                if !udp_targets.is_empty() {
+                                    let total_chunks = ((nal_bytes.len() + H264_UDP_CHUNK_BYTES - 1)
+                                        / H264_UDP_CHUNK_BYTES)
+                                        .max(1) as u16;
+                                    for (idx, slice) in nal_bytes.chunks(H264_UDP_CHUNK_BYTES).enumerate() {
+                                        let pkt = UdpNetplayPacket::StreamH264Chunk {
+                                            frame,
+                                            width,
+                                            height,
+                                            aspect_ratio,
+                                            is_keyframe,
+                                            chunk_idx: idx as u16,
+                                            chunk_count: total_chunks,
+                                            data: slice.to_vec(),
+                                        };
+                                        if let Ok(bytes) = bincode::serialize(&pkt) {
+                                            for &addr in &udp_targets {
+                                                let _ = udp_tx_sock.send_to(&bytes, addr).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !tcp_targets.is_empty() {
+                                    let msg = HostToClient::StreamH264 {
+                                        frame,
+                                        width,
+                                        height,
+                                        aspect_ratio,
+                                        is_keyframe,
+                                        nal_bytes,
+                                    };
+                                    for q in tcp_targets {
+                                        if is_keyframe {
+                                            q.push_keyframe(msg.clone());
+                                        } else {
+                                            let _ = q.push_delta(msg.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            HostCommand::BroadcastStreamAudio {
+                                frame,
+                                sample_rate,
+                                pcm,
+                            } => {
+                                if pcm.is_empty() {
+                                    continue;
+                                }
+                                let (udp_targets, tcp_targets): (
+                                    Vec<SocketAddr>,
+                                    Vec<mpsc::UnboundedSender<HostToClient>>,
+                                ) = {
+                                    let st = shared_main.lock().unwrap();
+                                    let mut u = Vec::new();
+                                    let mut t = Vec::new();
+                                    for c in st.clients.values() {
+                                        if !c.joined || c.stream_codec != StreamCodec::H264 {
+                                            continue;
+                                        }
+                                        if c.udp_confirmed {
+                                            u.push(c.udp_addr);
+                                        } else {
+                                            t.push(c.tcp_tx.clone());
+                                        }
+                                    }
+                                    (u, t)
+                                };
+                                if !udp_targets.is_empty() {
+                                    // Split stereo PCM into MTU-safe <= 600 i16 samples (~1200 bytes)
+                                    for chunk in pcm.chunks(600) {
+                                        let pkt = UdpNetplayPacket::StreamAudio {
+                                            frame,
+                                            sample_rate,
+                                            pcm: chunk.to_vec(),
+                                        };
+                                        if let Ok(bytes) = bincode::serialize(&pkt) {
+                                            for &addr in &udp_targets {
+                                                let _ = udp_tx_sock.send_to(&bytes, addr).await;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !tcp_targets.is_empty() {
+                                    let msg = HostToClient::StreamAudio { sample_rate, pcm };
+                                    for tx in tcp_targets {
+                                        let _ = tx.send(msg.clone());
+                                    }
                                 }
                             }
                             HostCommand::BroadcastCheats { apply_at_frame, cheats } => {
@@ -915,12 +1086,12 @@ async fn handle_client_tcp(
 
     // 1. Expect Hello
     let hello = match tokio::time::timeout(Duration::from_secs(5), read_framed::<_, ClientToHost>(&mut reader)).await {
-        Ok(Ok(ClientToHost::Hello { protocol_version, nickname, installed_cores, udp_port })) => {
-            (protocol_version, nickname, installed_cores, udp_port)
+        Ok(Ok(ClientToHost::Hello { protocol_version, nickname, installed_cores, udp_port, supports_h264 })) => {
+            (protocol_version, nickname, installed_cores, udp_port, supports_h264)
         }
         _ => return,
     };
-    let (proto_ver, nickname, installed_cores, client_udp_port) = hello;
+    let (proto_ver, nickname, installed_cores, client_udp_port, client_supports_h264) = hello;
 
     if proto_ver != PROTOCOL_VERSION {
         let _ = write_framed(&mut writer, &HostToClient::Reject {
@@ -943,6 +1114,12 @@ async fn handle_client_tcp(
             let id = st.next_client_id;
             st.next_client_id += 1;
             let udp_addr = SocketAddr::new(peer_addr.ip(), client_udp_port);
+            let negotiated_codec =
+                if st.netplay_mode == NetplayMode::Stream && st.host_supports_h264 && client_supports_h264 {
+                    StreamCodec::H264
+                } else {
+                    StreamCodec::Rgb565Lz4
+                };
             st.clients.insert(id, ConnectedClient {
                 client_id: id,
                 nickname: nickname.clone(),
@@ -952,6 +1129,7 @@ async fn handle_client_tcp(
                 udp_confirmed: false,
                 tcp_tx: tx.clone(),
                 media_q: Arc::clone(&media_q),
+                stream_codec: negotiated_codec,
                 joined: false,
                 need_keyframe: true,
                 last_active: Instant::now(),
@@ -973,6 +1151,7 @@ async fn handle_client_tcp(
                 max_rollback: st.max_rollback,
                 udp_port: st.udp_port,
                 netplay_mode: st.netplay_mode,
+                stream_codec: negotiated_codec,
                 files: welcome_files,
                 players: st.player_list(),
             };
@@ -1193,10 +1372,11 @@ async fn handle_client_tcp(
     media_q.clear_all();
 
     // Cleanup on disconnect
-    let removed = {
+    let (client_opt, players, codec_counts) = {
         let mut st = shared.lock().unwrap();
         let c = st.clients.remove(&client_id);
         let players = st.player_list();
+        let counts = st.codec_counts();
         st.broadcast_tcp(HostToClient::PlayersUpdated { players: players.clone() });
         if let Ok(mut b) = beacon.lock() {
             b.player_count = players.len() as u8;
@@ -1206,11 +1386,14 @@ async fn handle_client_tcp(
                 }
             }
         }
-        (c, players)
+        (c, players, counts)
     };
-    let (client_opt, players) = removed;
     if let Some(c) = client_opt {
         let _ = event_tx.send(HostEvent::PlayersChanged(players));
+        let _ = event_tx.send(HostEvent::StreamCodecCounts {
+            lz4_clients: codec_counts.0,
+            h264_clients: codec_counts.1,
+        });
         let _ = event_tx.send(HostEvent::ClientDisconnected {
             client_id,
             nickname: c.nickname,

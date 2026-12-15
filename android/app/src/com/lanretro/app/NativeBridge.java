@@ -26,7 +26,13 @@ public final class NativeBridge {
     public static native void nativeSetNickname(String nick);
     public static native void nativeSetDisplayMode(int mode);
     public static native void nativeSetNetplayMode(int mode);
+    public static native void nativeSetH264Capable(boolean supported);
     public static native boolean nativeIsStreamClient();
+    public static native boolean nativeIsH264StreamClient();
+    public static native int nativeGetHostH264Flags();
+    public static native void nativePushH264Encoded(long frame, int width, int height, float aspect, boolean isKeyframe, byte[] nalBytes);
+    public static native byte[] nativePopH264Unit(int[] outMeta);
+    public static native void nativeRequestH264Idr();
     public static native void nativeSetCustomRomDir(String dirPath);
     public static native void nativeToggleFavorite(String romPath, String coreId);
     public static native void nativeStartLocalGame(String romPath, String coreId, boolean hostLan, String roomName);

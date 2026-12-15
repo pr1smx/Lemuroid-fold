@@ -16,15 +16,15 @@ use crate::libretro::core::{LibretroCore, MAX_PLAYERS};
 use crate::net::client::{self, ClientCommand, ClientEvent, ClientHandle, DownloadProgress};
 use crate::net::discovery::{self, DiscoveredRoom, DiscoveryClient};
 use crate::net::host::{self, HostCommand, HostEvent, HostHandle, HostStartParams};
-use crate::net::protocol::{NetplayMode, PlayerInfo, RoomBeacon, compress_state};
+use crate::net::protocol::{NetplayMode, PlayerInfo, RoomBeacon, StreamCodec, compress_state};
 use crate::net::rollback::RollbackEngine;
 use crate::net::rom_sync;
 use crate::net::stream::{StreamDecoder, StreamEncoder};
 use jni::JNIEnv;
-use jni::objects::{JClass, JIntArray, JShortArray, JString};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::objects::{JByteArray, JClass, JIntArray, JShortArray, JString};
+use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jstring};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -189,6 +189,14 @@ impl Drop for StreamEncodeWorker {
     }
 }
 
+struct IncomingH264Unit {
+    frame: u64,
+    width: u16,
+    height: u16,
+    is_keyframe: bool,
+    nal_bytes: Vec<u8>,
+}
+
 enum SessionMode {
     Solo,
     Host {
@@ -198,6 +206,9 @@ enum SessionMode {
         stream_inputs: [u16; MAX_PLAYERS],
         stream_local_seat: Option<usize>,
         stream_has_clients: bool,
+        stream_lz4_clients: usize,
+        stream_h264_clients: usize,
+        h264_needs_idr: bool,
         stream_frame: u64,
         stream_worker: Option<StreamEncodeWorker>,
         players: Vec<PlayerInfo>,
@@ -226,7 +237,9 @@ struct ActiveStreamClient {
     local_seat: Option<usize>,
     players: Vec<PlayerInfo>,
     ping_ms: u32,
+    stream_codec: StreamCodec,
     decoder: StreamDecoder,
+    pending_h264: VecDeque<IncomingH264Unit>,
     audio_producer: AudioProducer,
     frame_width: usize,
     frame_height: usize,
@@ -285,6 +298,7 @@ struct Engine {
     hosted_beacon: Arc<Mutex<Option<RoomBeacon>>>,
     discovery_client: DiscoveryClient,
     local_ips: Vec<String>,
+    h264_supported: bool,
     screen: AppScreen,
     toasts: Vec<String>,
 }
@@ -333,6 +347,7 @@ impl Engine {
             hosted_beacon,
             discovery_client,
             local_ips,
+            h264_supported: false,
             screen: AppScreen::Lobby,
             toasts: Vec::new(),
         }
@@ -491,6 +506,7 @@ impl Engine {
                         input_delay: eff_delay,
                         max_rollback: 12,
                         netplay_mode,
+                        host_supports_h264: self.h264_supported,
                         hosted_files,
                         shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
                     };
@@ -524,6 +540,9 @@ impl Engine {
                                 stream_inputs: [0; MAX_PLAYERS],
                                 stream_local_seat: Some(0),
                                 stream_has_clients: false,
+                                stream_lz4_clients: 0,
+                                stream_h264_clients: 0,
+                                h264_needs_idr: true,
                                 stream_frame: 0,
                                 stream_worker,
                                 players,
@@ -578,6 +597,7 @@ impl Engine {
             installed_ids,
             self.effective_paths(),
             true,
+            self.h264_supported,
         );
         self.screen = AppScreen::Connecting(ConnectingState {
             handle,
@@ -615,6 +635,7 @@ impl Engine {
                         input_delay,
                         max_rollback,
                         netplay_mode,
+                        stream_codec,
                         frame,
                         raw_state,
                         cheats,
@@ -633,8 +654,11 @@ impl Engine {
                                 .map(|s| format!("{}P", s + 1))
                                 .unwrap_or_else(|| "观战".into());
                             self.toast(format!(
-                                "⚡ 已极速接入「{}」({}) — 座位 {}，零回滚零不同步！",
-                                room_name, game_title, seat_str
+                                "⚡ 已极速接入「{}」({}) — 座位 {} [{}]",
+                                room_name,
+                                game_title,
+                                seat_str,
+                                stream_codec.label()
                             ));
                             transition = Some(AppScreen::PlayingStream(Box::new(
                                 ActiveStreamClient {
@@ -647,7 +671,9 @@ impl Engine {
                                     local_seat: assigned_seat.map(|s| s as usize),
                                     players,
                                     ping_ms: 0,
+                                    stream_codec,
                                     decoder: StreamDecoder::new(),
+                                    pending_h264: VecDeque::with_capacity(6),
                                     audio_producer,
                                     frame_width: 0,
                                     frame_height: 0,
@@ -808,6 +834,44 @@ impl Engine {
                             }
                         }
                     }
+                    ClientEvent::StreamH264 {
+                        frame,
+                        width,
+                        height,
+                        aspect_ratio,
+                        is_keyframe,
+                        nal_bytes,
+                    } => {
+                        stream.bitrate_bytes_window += nal_bytes.len();
+                        stream.frame_width = width as usize;
+                        stream.frame_height = height as usize;
+                        if aspect_ratio > 0.3 {
+                            stream.aspect_ratio = aspect_ratio;
+                        }
+                        stream.fps_window_frames += 1;
+                        if is_keyframe {
+                            stream.pending_h264.clear();
+                        } else if stream.pending_h264.len() >= 4 {
+                            stream.pending_h264.pop_front();
+                        }
+                        stream.pending_h264.push_back(IncomingH264Unit {
+                            frame,
+                            width,
+                            height,
+                            is_keyframe,
+                            nal_bytes,
+                        });
+                        stream.frame_seq = stream.frame_seq.wrapping_add(1);
+                    }
+                    ClientEvent::StreamAudio { sample_rate, pcm } => {
+                        stream.bitrate_bytes_window += pcm.len() * 2;
+                        if !pcm.is_empty() {
+                            if (8000..=192000).contains(&sample_rate) {
+                                stream.audio_producer.set_source_sample_rate(sample_rate as f64);
+                            }
+                            stream.audio_producer.push_i16_stereo(&pcm);
+                        }
+                    }
                     ClientEvent::PlayersUpdated(new_players) => {
                         for p in &new_players {
                             if p.client_id == stream.client_id {
@@ -905,6 +969,9 @@ impl Engine {
                     stream_inputs,
                     stream_local_seat,
                     stream_has_clients,
+                    stream_lz4_clients,
+                    stream_h264_clients,
+                    h264_needs_idr,
                     stream_frame,
                     stream_worker,
                     players,
@@ -932,6 +999,7 @@ impl Engine {
                                     if let Some(w) = stream_worker.as_ref() {
                                         w.request_keyframe();
                                     }
+                                    *h264_needs_idr = true;
                                     new_toasts.push(format!("⚡ {} 已加入极速串流！", nickname));
                                 } else {
                                     let (compressed, crc) = match game.core.serialize_state() {
@@ -954,6 +1022,7 @@ impl Engine {
                                     if let Some(w) = stream_worker.as_ref() {
                                         w.request_keyframe();
                                     }
+                                    *h264_needs_idr = true;
                                 } else if let Ok(raw) = game.core.serialize_state() {
                                     let crc = crc32fast::hash(&raw);
                                     if let Ok(comp) = compress_state(&raw) {
@@ -985,6 +1054,17 @@ impl Engine {
                             HostEvent::StreamClientNeedsKeyframe => {
                                 if let Some(w) = stream_worker.as_ref() {
                                     w.request_keyframe();
+                                }
+                                *h264_needs_idr = true;
+                            }
+                            HostEvent::StreamCodecCounts {
+                                lz4_clients,
+                                h264_clients,
+                            } => {
+                                *stream_lz4_clients = lz4_clients;
+                                *stream_h264_clients = h264_clients;
+                                if h264_clients > 0 {
+                                    *h264_needs_idr = true;
                                 }
                             }
                             HostEvent::ClientDisconnected { nickname, freed_seat, reason, .. } => {
@@ -1187,6 +1267,8 @@ impl Engine {
                         stream_inputs,
                         stream_local_seat,
                         stream_has_clients,
+                        stream_lz4_clients,
+                        stream_h264_clients,
                         stream_frame,
                         stream_worker,
                         ..
@@ -1202,17 +1284,28 @@ impl Engine {
                             *stream_frame = stream_frame.wrapping_add(1);
                             if *stream_has_clients {
                                 let (sr, pcm) = game.core.take_captured_audio();
-                                if let (Some(worker), Some(fb)) = (stream_worker.as_ref(), game.core.frame_buffer()) {
-                                    if fb.width > 0 && fb.height > 0 {
-                                        worker.submit(
-                                            *stream_frame,
-                                            fb.width,
-                                            fb.height,
-                                            game.core.aspect_ratio(),
-                                            &fb.argb,
-                                            sr,
-                                            pcm,
-                                        );
+                                // Send UDP audio directly to any hardware H.264 clients
+                                if *stream_h264_clients > 0 && !pcm.is_empty() {
+                                    let _ = handle.cmd_tx.send(HostCommand::BroadcastStreamAudio {
+                                        frame: *stream_frame,
+                                        sample_rate: sr,
+                                        pcm: if *stream_lz4_clients > 0 { pcm.clone() } else { pcm.clone() },
+                                    });
+                                }
+                                // Only run CPU LZ4 encoder when RGB565+LZ4 clients (e.g. PC/Mac/fallback) are present!
+                                if *stream_lz4_clients > 0 {
+                                    if let (Some(worker), Some(fb)) = (stream_worker.as_ref(), game.core.frame_buffer()) {
+                                        if fb.width > 0 && fb.height > 0 {
+                                            worker.submit(
+                                                *stream_frame,
+                                                fb.width,
+                                                fb.height,
+                                                game.core.aspect_ratio(),
+                                                &fb.argb,
+                                                sr,
+                                                pcm,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1542,7 +1635,14 @@ impl Engine {
                             g.title, g.measured_fps, g.core_id
                         );
                     }
-                    SessionMode::Host { netplay_mode, rollback, stream_local_seat, players, .. } => {
+                    SessionMode::Host {
+                        netplay_mode,
+                        rollback,
+                        stream_local_seat,
+                        stream_h264_clients,
+                        players,
+                        ..
+                    } => {
                         dto.is_host = true;
                         let seat_opt = if *netplay_mode == NetplayMode::Stream {
                             *stream_local_seat
@@ -1552,7 +1652,11 @@ impl Engine {
                         dto.assigned_seat = seat_opt.map(|s| s as i32).unwrap_or(-1);
                         dto.players = players.clone();
                         let s = seat_opt.map(|x| format!("{}P", x + 1)).unwrap_or_else(|| "观战".into());
-                        let tag = if *netplay_mode == NetplayMode::Stream { "⚡串流" } else { "回滚" };
+                        let tag = if *netplay_mode == NetplayMode::Stream {
+                            if *stream_h264_clients > 0 { "⚡H264" } else { "⚡串流" }
+                        } else {
+                            "回滚"
+                        };
                         dto.hud_short = format!("{}·{}", s, tag);
                         dto.hud_text = format!("主机 {} [{}] | {} ({}/{}人) | {:.0} FPS", s, tag, g.title, players.len(), g.max_players, g.measured_fps);
                         let p_list: Vec<String> = players
@@ -1567,7 +1671,11 @@ impl Engine {
                             })
                             .collect();
                         let extra = if *netplay_mode == NetplayMode::Stream {
-                            "模式: ⚡极速串流".to_string()
+                            if *stream_h264_clients > 0 {
+                                "模式: ⚡H.264硬编UDP".to_string()
+                            } else {
+                                "模式: ⚡极速串流".to_string()
+                            }
                         } else {
                             format!("回滚: {}", rollback.rollback_count)
                         };
@@ -1642,7 +1750,8 @@ impl Engine {
                     })
                     .collect();
                 dto.hud_detail = format!(
-                    "⚡极速串流 {} · {}人 · 延迟 {}ms\n游戏: {}\n接收: {:.0} FPS   码率: {} kbps\n玩家: {}",
+                    "⚡{} {} · {}人 · 延迟 {}ms\n游戏: {}\n接收: {:.0} FPS   码率: {} kbps\n玩家: {}",
+                    st.stream_codec.label(),
                     s,
                     st.players.len(),
                     st.ping_ms,
@@ -1763,6 +1872,19 @@ pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeSetNetplayMode(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeSetH264Capable(
+    _env: JNIEnv,
+    _cls: JClass,
+    supported: jboolean,
+) {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            eng.h264_supported = supported != 0;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeIsStreamClient(
     _env: JNIEnv,
     _cls: JClass,
@@ -1775,6 +1897,131 @@ pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeIsStreamClient(
         }
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeIsH264StreamClient(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jboolean {
+    if let Ok(guard) = engine_lock().lock() {
+        if let Some(ref eng) = *guard {
+            if let AppScreen::PlayingStream(ref st) = eng.screen {
+                if st.stream_codec == StreamCodec::H264 {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Returns Host H.264 encode flags: bit 0 = has active H.264 clients, bit 1 = force IDR keyframe (clears flag).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeGetHostH264Flags(
+    _env: JNIEnv,
+    _cls: JClass,
+) -> jint {
+    if let Ok(mut guard) = engine_lock().lock() {
+        if let Some(ref mut eng) = *guard {
+            if let AppScreen::Playing(ref mut g) = eng.screen {
+                if let SessionMode::Host {
+                    netplay_mode,
+                    stream_h264_clients,
+                    h264_needs_idr,
+                    ..
+                } = &mut g.mode
+                {
+                    if *netplay_mode == NetplayMode::Stream && *stream_h264_clients > 0 {
+                        let mut flags = 1;
+                        if *h264_needs_idr {
+                            flags |= 2;
+                            *h264_needs_idr = false;
+                        }
+                        return flags;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativePushH264Encoded(
+    env: JNIEnv,
+    _cls: JClass,
+    frame: jlong,
+    width: jint,
+    height: jint,
+    aspect: jfloat,
+    is_keyframe: jboolean,
+    nal_bytes: JByteArray,
+) {
+    let Ok(bytes) = env.convert_byte_array(nal_bytes) else { return; };
+    if bytes.is_empty() {
+        return;
+    }
+    if let Ok(guard) = engine_lock().lock() {
+        if let Some(ref eng) = *guard {
+            if let AppScreen::Playing(ref g) = eng.screen {
+                if let SessionMode::Host { handle, .. } = &g.mode {
+                    let _ = handle.cmd_tx.send(HostCommand::BroadcastStreamH264 {
+                        frame: frame.max(1) as u64,
+                        width: width.clamp(16, 4096) as u16,
+                        height: height.clamp(16, 4096) as u16,
+                        aspect_ratio: aspect,
+                        is_keyframe: is_keyframe != 0,
+                        nal_bytes: bytes,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Pops the next reassembled H.264 NAL unit for the client hardware decoder.
+/// Writes `[width, height, is_keyframe, frame_low31]` into `outMeta`. Returns `null` if queue is empty.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativePopH264Unit(
+    env: JNIEnv,
+    _cls: JClass,
+    out_meta: JIntArray,
+) -> jbyteArray {
+    let unit = {
+        let Ok(mut guard) = engine_lock().lock() else { return std::ptr::null_mut(); };
+        let Some(ref mut eng) = *guard else { return std::ptr::null_mut(); };
+        let AppScreen::PlayingStream(ref mut st) = eng.screen else { return std::ptr::null_mut(); };
+        st.pending_h264.pop_front()
+    };
+    let Some(u) = unit else {
+        return std::ptr::null_mut();
+    };
+    let meta = [
+        u.width as jint,
+        u.height as jint,
+        if u.is_keyframe { 1 } else { 0 },
+        (u.frame & 0x7FFF_FFFF) as jint,
+    ];
+    let _ = env.set_int_array_region(&out_meta, 0, &meta);
+    match env.byte_array_from_slice(&u.nal_bytes) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lanretro_app_NativeBridge_nativeRequestH264Idr(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    if let Ok(guard) = engine_lock().lock() {
+        if let Some(ref eng) = *guard {
+            if let AppScreen::PlayingStream(ref st) = eng.screen {
+                let _ = st.handle.cmd_tx.send(ClientCommand::RequestResync(0));
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -13,8 +13,10 @@ import android.content.res.Configuration;
 import android.net.wifi.p2p.WifiP2pDevice;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.view.TextureView;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
@@ -107,6 +109,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
     private FrameLayout rootContainer;
     private LinearLayout lobbyRoot;
     private LinearLayout connectingRoot;
+    private FrameLayout playingContainer;
+    private TextureView h264VideoView;
+    private Surface h264Surface;
     private GameView gameView;
 
     // Lobby UI components
@@ -199,6 +204,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 : "Android玩家";
 
         NativeBridge.nativeInit(nativeLibDir, runtimeDir.getAbsolutePath(), defaultNick);
+        NativeBridge.nativeSetH264Capable(H264HardwareCodec.isHardwareSupported());
         NativeBridge.nativeTriggerScan();
 
         initWifiDirect();
@@ -694,10 +700,51 @@ public class MainActivity extends Activity implements GameView.HostCallback {
         rootContainer.addView(connectingRoot, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 3. GameView (initially GONE)
+        // 3. Playing container: hardware H.264 TextureView underneath + translucent GameView controls on top
+        playingContainer = new FrameLayout(this);
+        playingContainer.setBackgroundColor(Color.BLACK);
+        playingContainer.setVisibility(View.GONE);
+
+        h264VideoView = new TextureView(this);
+        h264VideoView.setVisibility(View.GONE);
+        h264VideoView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                if (h264Surface != null) {
+                    try { h264Surface.release(); } catch (Throwable ignored) {}
+                }
+                h264Surface = new Surface(surface);
+                if (gameView != null) {
+                    gameView.setH264OutputSurface(h264Surface);
+                }
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                if (gameView != null) {
+                    gameView.setH264OutputSurface(null);
+                }
+                if (h264Surface != null) {
+                    try { h264Surface.release(); } catch (Throwable ignored) {}
+                    h264Surface = null;
+                }
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
+        });
+        playingContainer.addView(h264VideoView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         gameView = new GameView(this, this);
-        gameView.setVisibility(View.GONE);
-        rootContainer.addView(gameView, new FrameLayout.LayoutParams(
+        playingContainer.addView(gameView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        rootContainer.addView(playingContainer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
@@ -847,6 +894,7 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             lobbyRoot.setVisibility(View.GONE);
             connectingRoot.setVisibility(View.GONE);
             gameView.setHudExpanded(false);
+            playingContainer.setVisibility(View.VISIBLE);
             gameView.setVisibility(View.VISIBLE);
             applyPlayingOrientation();
             applyControlPrefsToView();
@@ -854,7 +902,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             gameView.requestFocus();
         } else if ("connecting".equals(mode)) {
             lobbyRoot.setVisibility(View.GONE);
-            gameView.setVisibility(View.GONE);
+            gameView.stopHardwareCodecs();
+            h264VideoView.setVisibility(View.GONE);
+            playingContainer.setVisibility(View.GONE);
             connectingRoot.setVisibility(View.VISIBLE);
             if (!lockOrientation) {
                 setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -862,7 +912,9 @@ public class MainActivity extends Activity implements GameView.HostCallback {
             applyImmersiveFullscreen(false);
         } else {
             connectingRoot.setVisibility(View.GONE);
-            gameView.setVisibility(View.GONE);
+            gameView.stopHardwareCodecs();
+            h264VideoView.setVisibility(View.GONE);
+            playingContainer.setVisibility(View.GONE);
             lobbyRoot.setVisibility(View.VISIBLE);
             if (!lockOrientation) {
                 setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
@@ -3043,6 +3095,29 @@ public class MainActivity extends Activity implements GameView.HostCallback {
                 })
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    @Override
+    public void onH264ViewportChanged(boolean active, int left, int top, int width, int height) {
+        if (h264VideoView == null) return;
+        if (!active || width <= 0 || height <= 0) {
+            h264VideoView.setVisibility(View.GONE);
+            return;
+        }
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(width, height);
+        lp.leftMargin = left;
+        lp.topMargin = top;
+        h264VideoView.setLayoutParams(lp);
+        if (h264VideoView.getVisibility() != View.VISIBLE) {
+            h264VideoView.setVisibility(View.VISIBLE);
+        }
+        if (h264VideoView.isAvailable() && h264Surface == null) {
+            SurfaceTexture st = h264VideoView.getSurfaceTexture();
+            if (st != null) {
+                h264Surface = new Surface(st);
+                gameView.setH264OutputSurface(h264Surface);
+            }
+        }
     }
 
     @Override

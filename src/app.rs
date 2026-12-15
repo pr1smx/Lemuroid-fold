@@ -611,6 +611,7 @@ impl LanRetroApp {
                         input_delay: eff_delay,
                         max_rollback: self.config.max_rollback_frames,
                         netplay_mode,
+                        host_supports_h264: false,
                         hosted_files,
                         shared_hosted_beacon: Some(Arc::clone(&self.hosted_beacon)),
                     };
@@ -854,6 +855,7 @@ impl LanRetroApp {
             installed_ids,
             self.effective_paths(),
             self.config.auto_follow_host_game,
+            false,
         );
         self.screen = AppScreen::Connecting(ConnectingState {
             handle,
@@ -915,6 +917,7 @@ impl LanRetroApp {
                         input_delay,
                         max_rollback,
                         netplay_mode,
+                        stream_codec: _,
                         frame,
                         raw_state,
                         cheats,
@@ -1193,6 +1196,7 @@ impl LanRetroApp {
                                     w.request_keyframe();
                                 }
                             }
+                            HostEvent::StreamCodecCounts { .. } => {}
                             HostEvent::ClientDisconnected {
                                 nickname,
                                 freed_seat,

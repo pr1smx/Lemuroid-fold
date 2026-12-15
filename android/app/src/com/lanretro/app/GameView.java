@@ -5,6 +5,8 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
@@ -15,6 +17,7 @@ import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
@@ -33,6 +36,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         void onOpenMenu();
         void onToggleTurboQuick();
         void onCycleLayoutQuick();
+        void onH264ViewportChanged(boolean active, int left, int top, int width, int height);
     }
 
     private static class TouchButton {
@@ -87,6 +91,15 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private float resyncSpinDeg = 0f;
     private volatile boolean uiDirty = true;
     private volatile int renderFps = 0;
+
+    // Hardware H.264 zero-copy encoder (Host) & decoder (Client)
+    private final H264HardwareCodec.HostEncoder h264Encoder = new H264HardwareCodec.HostEncoder();
+    private final H264HardwareCodec.ClientDecoder h264Decoder = new H264HardwareCodec.ClientDecoder();
+    private volatile boolean h264ClientMode = false;
+    private boolean h264EncoderActive = false;
+    private int lastH264Left = -1, lastH264Top = -1, lastH264W = -1, lastH264H = -1;
+    private boolean lastH264Visible = false;
+    private final int[] h264MetaBuf = new int[4];
 
     // Slab landscape edge-docked half-hidden pull-out drawers (left: Coin/Start, right: Turbo/Layout/Menu)
     private static final long DOCK_AUTO_HIDE_MS = 5000L;
@@ -163,6 +176,8 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         super(context);
         this.callback = callback;
         getHolder().addCallback(this);
+        setZOrderOnTop(true);
+        getHolder().setFormat(PixelFormat.TRANSLUCENT);
         setFocusable(true);
         setFocusableInTouchMode(true);
         setKeepScreenOn(true);
@@ -479,6 +494,52 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         renderThread.start();
     }
 
+    public void setH264OutputSurface(Surface surface) {
+        h264Decoder.setOutputSurface(surface);
+    }
+
+    public void stopHardwareCodecs() {
+        h264Encoder.stop();
+        h264Decoder.stop();
+        h264EncoderActive = false;
+        h264ClientMode = false;
+        notifyH264Viewport(false, 0, 0, 0, 0);
+    }
+
+    private void notifyH264Viewport(boolean active, int left, int top, int w, int h) {
+        if (active == lastH264Visible
+                && (!active || (left == lastH264Left && top == lastH264Top && w == lastH264W && h == lastH264H))) {
+            return;
+        }
+        lastH264Visible = active;
+        lastH264Left = left;
+        lastH264Top = top;
+        lastH264W = w;
+        lastH264H = h;
+        if (callback != null) {
+            post(() -> callback.onH264ViewportChanged(active, left, top, w, h));
+        }
+    }
+
+    private void syncH264ViewportRect(int cw, int ch) {
+        if (cw <= 0 || ch <= 0) return;
+        float viewBottom = resolvedSplitDeck ? splitY : ch;
+        float videoH = Math.max(viewBottom, 1f);
+        float targetAspect = aspectRatio > 0.3f ? aspectRatio : (4f / 3f);
+        float boxAspect = (float) cw / videoH;
+        float drawW, drawH;
+        if (boxAspect > targetAspect) {
+            drawH = videoH;
+            drawW = videoH * targetAspect;
+        } else {
+            drawW = cw;
+            drawH = cw / targetAspect;
+        }
+        int left = Math.round((cw - drawW) * 0.5f);
+        int top = Math.round((videoH - drawH) * 0.5f);
+        notifyH264Viewport(true, left, top, Math.max(1, Math.round(drawW)), Math.max(1, Math.round(drawH)));
+    }
+
     public void stopLoop() {
         running = false;
         if (renderThread != null) {
@@ -488,6 +549,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
             renderThread = null;
         }
+        stopHardwareCodecs();
     }
 
     @Override
@@ -539,6 +601,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         long nextDeadlineNs = System.nanoTime();
         int periodPollCounter = 0;
         boolean streamClient = false;
+        boolean h264Stream = false;
         float displayHz = queryDisplayRefreshHz();
         long fpsWinStartNs = System.nanoTime();
         int fpsWinDraws = 0;
@@ -548,9 +611,18 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         while (running) {
             long iterStartNs = System.nanoTime();
 
-            // Query exact core frame period & display refresh rate periodically
+            // Query exact core frame period & stream codec mode periodically
             if (periodPollCounter <= 0) {
                 streamClient = NativeBridge.nativeIsStreamClient();
+                h264Stream = streamClient && NativeBridge.nativeIsH264StreamClient();
+                if (h264ClientMode != h264Stream) {
+                    h264ClientMode = h264Stream;
+                    uiDirty = true;
+                    if (!h264Stream) {
+                        h264Decoder.stop();
+                        notifyH264Viewport(false, 0, 0, 0, 0);
+                    }
+                }
                 if (!streamClient) {
                     long queried = NativeBridge.nativeGetTargetFrameTimeNs();
                     if (queried >= 8_000_000L && queried <= 42_000_000L) {
@@ -558,7 +630,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                     }
                 }
                 displayHz = queryDisplayRefreshHz();
-                periodPollCounter = 30;
+                periodPollCounter = 20;
             } else {
                 periodPollCounter--;
             }
@@ -568,7 +640,22 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
 
             boolean hasNewFrame = false;
             long seq = NativeBridge.nativeStepFrame(combinedInput, activeTurbo, turboIntervalMs);
-            if (seq != 0 && seq != lastFrameSeq) {
+
+            if (h264Stream) {
+                // Zero-copy hardware H.264 Client: feed UDP-reassembled NALs straight into MediaCodec -> TextureView GPU Surface!
+                syncH264ViewportRect(getWidth(), getHeight());
+                int fed = 0;
+                while (fed < 4) {
+                    byte[] nal = NativeBridge.nativePopH264Unit(h264MetaBuf);
+                    if (nal == null) break;
+                    h264Decoder.feedNal(h264MetaBuf[0], h264MetaBuf[1], h264MetaBuf[2] != 0, nal);
+                    fed++;
+                }
+                int hwRendered = h264Decoder.takeRenderedFramesCount();
+                if (hwRendered > 0) {
+                    fpsWinDraws += hwRendered;
+                }
+            } else if (seq != 0 && seq != lastFrameSeq) {
                 int packed = NativeBridge.nativeCopyFrameArgb(pixelBuf);
                 if (packed < 0) {
                     int needed = -packed;
@@ -587,6 +674,18 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                         frameBitmap.setPixels(pixelBuf, 0, w, 0, 0, w, h);
                         lastFrameSeq = seq;
                         hasNewFrame = true;
+
+                        // Host hardware H.264 encode hook (only active when >=1 H.264 client is joined!)
+                        if (!streamClient) {
+                            int h264Flags = NativeBridge.nativeGetHostH264Flags();
+                            if ((h264Flags & 1) != 0) {
+                                h264EncoderActive = true;
+                                h264Encoder.submitFrame(frameBitmap, aspectRatio, (h264Flags & 2) != 0);
+                            } else if (h264EncoderActive) {
+                                h264EncoderActive = false;
+                                h264Encoder.stop();
+                            }
+                        }
                     }
                 }
             }
@@ -640,7 +739,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
 
             // Track REAL display-presented game FPS (never inflated by multi-step catch-up!)
-            if (hasNewFrame && posted) {
+            if (!h264Stream && hasNewFrame && posted) {
                 fpsWinDraws++;
             }
             long nowNs = System.nanoTime();
@@ -689,7 +788,12 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void drawScene(Canvas c) {
         int cw = c.getWidth();
         int ch = c.getHeight();
-        c.drawRect(0, 0, cw, ch, bgPaint);
+        if (h264ClientMode) {
+            // Transparent overlay so GPU-decoded TextureView H.264 video shines directly underneath!
+            c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+        } else {
+            c.drawRect(0, 0, cw, ch, bgPaint);
+        }
 
         // Compute display viewport (top half for foldable split-deck, full screen for slab/gamepad)
         float viewTop = 0f;
@@ -697,7 +801,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         float videoTop = viewTop;
         float videoH = Math.max(viewBottom - videoTop, 1f);
 
-        if (frameBitmap != null && frameW > 0 && frameH > 0) {
+        if (!h264ClientMode && frameBitmap != null && frameW > 0 && frameH > 0) {
             float targetAspect = aspectRatio > 0.3f ? aspectRatio : ((float) frameW / (float) frameH);
             float boxAspect = (float) cw / videoH;
             float drawW, drawH;
